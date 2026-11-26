@@ -627,28 +627,44 @@ const geoStyle=f=>{
 };
 let GEO_STATE='idle',SCS=null;
 
+// 底图取数带一次重试: 劣化链路(中国侧→海外 VPS 实测 <3KB/s)首拉容易超时,
+// 重试一次能救回大部分; 仍失败就退回栅格底图(不白屏)。
+async function fetchGeo(url,ms){
+  for(let i=0;i<2;i++){
+    try{return await jget(url,ms||60000);}
+    catch(e){if(i===1)throw e;await new Promise(r=>setTimeout(r,3000));}
+  }
+}
+
 async function loadGeo(){
   if(GEO_STATE==='loading'||GEO_STATE==='done')return;
   GEO_STATE='loading';
   try{
-    const [w,c]=await Promise.all([jget('/api/geo/world',90000),jget('/api/geo/china',90000)]);
-    if(!w||!c||!w.features||!c.features)throw new Error('底图数据为空');
-    drawGeo(w,c);
+    // 中国面优先: 红色中国是本面板的关键信息, 不必等世界底图
+    const c=await fetchGeo('/api/geo/china',60000);
+    if(!c||!c.features)throw new Error('底图数据为空');
+    drawChina(c);
+    GEO_STATE='partial';
+    const w=await fetchGeo('/api/geo/world',90000);
+    if(w&&w.features)drawWorld(w);
     GEO_STATE='done';
   }catch(e){
-    GEO_STATE='failed';
+    GEO_STATE=GEO_STATE==='partial'?'partial':'failed';
     console.warn('geo base map failed',e);
     toast('国界底图加载失败, 已退回栅格底图',false);
   }
 }
 
-function drawGeo(w,c){
+function drawWorld(w){
   L.geoJSON(w,{pane:'geoBase',
     style:geoStyle,
     onEachFeature:(f,ly)=>{
       const p=f.properties||{};
       if(p.tag==='disputed'&&p.name)ly.bindTooltip(p.name,{sticky:true});
     }}).addTo(MAP);
+}
+
+function drawChina(c){
   L.geoJSON(c,{pane:'geoChina',
     style:geoStyle,
     onEachFeature:(f,ly)=>{

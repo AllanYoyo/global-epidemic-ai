@@ -347,6 +347,7 @@ bash scripts/deploy_update.sh policy                        # 生产更新（git
 - 开发在 Windows（注意 CJK 字体：templates/base.py 按 platform 选 Microsoft YaHei / Noto Sans CJK SC），生产是 Linux VPS。
 - webapp 面板只读 + 一键生成日报；events API 需显式 `record_type=policy` 才返回数据。勿裸暴露公网。
 - 地理编码（2026-11-21 重做）：**内置离线质心表 `webapp/geo_centroids.json`（313 条，覆盖 ePing 全部 189 成员名）优先 → 磁盘缓存 `data/geocache.json`（只存成功结果，失败不落盘、加载时丢弃历史 None）→ Nominatim 在线兜底**（网络级失败关闸 10 分钟，防 /api/events 被逐国烧超时卡死）；坐标只用于打点，展示名仍是 country_cn（涉台表述不受影响）。`RADAR_GEO=0` 关闭；同国多点做确定性偏移。诊断用 `python scripts/diagnose_map.py`（只读）。**面板 API 带 gzip + ETag/304**（1.2MB → 0.2MB；数据没变 304 零传输）——别去掉，劣化传输路径下裸大响应会让前端 fetch 永远等不完、整页数据区死掉（known-issues H7）。
+- **地图国界底图（2026-11-26 新增）**：面板原先只有 Esri 栅格底图 + 事件圆点，**没有国家面层**，无法按国家着色。现引入矢量底图：`scripts/build_map_geo.py` 按固定来源生成 `webapp/static/geo/{world,china}.geojson`（可复现，**底图固化进仓库，生产不依赖任何外部地图服务**——jsdelivr 实测被重置，与 M49 的 nominatim 同类教训），前端经 `/api/geo/<name>` 取（gzip + ETag/304 同款通道）。**着色口径**：中国面（DataV 官方审图口径的分省数据）与争议领土一律红色，其余国家灰蓝；世界文件里已剔除 `China` 要素以免两套边界叠画；争议领土（克什米尔地区、中印边界未定界区、锡亚琴冰川）在世界文件里以 `tag=disputed` 标出，红色 + 虚线边界；右下角另有南海诸岛插图（官方地图惯例）。**图例只留影响等级色标，国家着色与数据来源一律不写文字说明**（用户 2026-11-26 两次拍板）。**改底图必须改 `build_map_geo.py` 并重跑**，别手改 geojson。
 - cron 部署要求时区 Asia/Shanghai，且需在 crontab 手工补 PATH（见 config/crontab.example）。
 - 提交信息用 conventional commits（feat/fix/docs/chore(scope)），详见 git log 风格。
 - 敏感区改动前先读：`docs/event-schema.md`、`prompts/policy-impact.md`（研判口径）、`config/sources.yaml`（源分级 tier、track 轨道、schedule 档位与国别周轮转分片）。

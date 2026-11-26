@@ -292,6 +292,34 @@ def _gzip_json_response(resp):
     return resp
 
 
+# ---- 地图底图(国家/中国边界)静态数据 ----
+# 2026-11-26 新增: 面板原先只有 Esri 栅格底图 + 事件圆点, 没有国家面层 ——
+# 想把中国(含中国台湾省、香港、澳门、南海诸岛)与争议领土画成红色, 必须有边界矢量。
+# 在线 CDN 在中国侧不可靠(jsdelivr 实测被重置, 与 nominatim 同一类问题),
+# 故把底图**固化进仓库**(webapp/static/geo/*.geojson), 由 scripts/build_map_geo.py
+# 按固定来源可复现生成 —— 生产不依赖任何外部地图服务。
+GEO_FILES = {"world": "world.geojson", "china": "china.geojson"}
+_geo_cache = {}
+
+
+@app.get("/api/geo/<name>")
+def api_geo(name):
+    fn = GEO_FILES.get(name)
+    if not fn:
+        return jsonify({"ok": False, "error": "unknown dataset"}), 404
+    data = _geo_cache.get(name)
+    if data is None:
+        try:
+            with open(os.path.join(HERE, "static", "geo", fn), "rb") as f:
+                data = f.read()
+        except OSError:
+            return jsonify({"ok": False, "error": "dataset missing"}), 404
+        _geo_cache[name] = data          # 进程内缓存: 文件不变, 每次请求不再读盘
+    # 走既有的 gzip/ETag 通道: 底图约 480KB, 未压缩在劣化链路上传不完
+    # (与 2026-11-21 台账接口那次事故同构)。_conditional_json 负责 304 空响应。
+    return _conditional_json(Response(data, mimetype="application/json"))
+
+
 @app.get("/")
 def index():
     return Response(INDEX_HTML, mimetype="text/html")
@@ -431,9 +459,13 @@ nav{display:flex;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line)}
 nav button.active{border-color:var(--accent);color:var(--accent);font-weight:600}
 main{padding:14px 20px}
 section[hidden]{display:none}
-#map{height:calc(100vh - 190px);border-radius:10px;border:1px solid var(--line)}
+#map{height:calc(100vh - 190px);border-radius:10px;border:1px solid var(--line);background:#0b1220}
 .legend{position:absolute;bottom:26px;left:34px;z-index:500;background:rgba(10,16,30,.85);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:12px;display:flex;gap:14px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+/* 南海诸岛插图(官方地图惯例: 主图右下角另置南海诸岛小图) */
+#scs{position:absolute;right:12px;bottom:26px;width:186px;height:206px;z-index:500;border:1px solid var(--line);border-radius:8px;background:#0b1220;overflow:hidden}
+#scs .cap{position:absolute;top:0;left:0;right:0;text-align:center;font-size:11px;color:var(--dim);background:rgba(10,16,30,.8);z-index:501;padding:2px 0}
+#scs .map{position:absolute;inset:0;background:#0b1220}
 .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
 select,input[type=text]{background:#0e1730;border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:6px 10px;font-size:13px}
 table{width:100%;border-collapse:collapse;font-size:13px}
@@ -480,6 +512,7 @@ a{color:#7ab3ff;text-decoration:none} a:hover{text-decoration:underline}
       <span><i style="background:#52c41a"></i>低影响</span>
       <span><i style="background:#8c8c8c"></i>未研判</span>
     </div>
+    <div id="scs"><div class="cap">南海诸岛</div><div class="map" id="scsMap"></div></div>
   </div>
   <div id="genLog"></div>
 </section>
@@ -562,10 +595,90 @@ function initMap(){
     return;
   }
   MAP=L.map('map',{center:[28,45],zoom:2,worldCopyJump:true,minZoom:2,attributionControl:false});
+  // 底图分层: 栅格(200) < 国界矢量(350/360) < 事件打点(overlayPane 400) ——
+  // 打点永远压在国界之上, 不会被面层盖住。
+  MAP.createPane('geoBase'); MAP.getPane('geoBase').style.zIndex=350;
+  MAP.createPane('geoChina'); MAP.getPane('geoChina').style.zIndex=360;
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',{
     maxZoom:16,attribution:'Tiles © Esri — Esri, HERE, Garmin, USGS, NGA'}).addTo(MAP);
   MARKERS=L.layerGroup().addTo(MAP);
   MAP_READY=true;
+  loadGeo();   // 国界矢量底图: 拉不到就继续用栅格底图, 不影响打点
+}
+
+// ---- 国界矢量底图(2026-11-26) ----
+// 中国(含中国台湾省、香港、澳门、南海诸岛)与争议领土一律红色; 其余国家灰蓝。
+// 边界数据固化在仓库里(webapp/static/geo/*.geojson, 由 scripts/build_map_geo.py 生成),
+// 生产不依赖任何外部地图服务 —— 与取数段的教训一致: 中国侧网络够不着的外部依赖
+// 一律内化。拉取失败只退回栅格底图, 不让地图整块空白。
+const GEO_STYLE={
+  country:{color:'rgba(150,172,208,.42)',weight:.5,fillColor:'rgba(112,140,186,.12)',fillOpacity:1,interactive:false},
+  china:{color:'#ff8b8a',weight:1,fillColor:'#ff4d4f',fillOpacity:.62},
+  disputed:{color:'#ff9a99',weight:1,dashArray:'3 2',fillColor:'#ff4d4f',fillOpacity:.62},
+  dash:{color:'#ff4d4f',weight:1.8,fillColor:'#ff4d4f',fillOpacity:.9,interactive:false}
+};
+// 要素 tag → 样式。**必须显式映射**: 未命中的 tag 会让 style() 返回 undefined,
+// Leaflet 退回默认蓝色(#3388ff) —— 中国就不是红色了(踩过一次)。
+const GEO_TAG_STYLE={country:'country',province:'china',taiwan:'china',hk:'china',
+                      mo:'china',dash:'dash',disputed:'disputed'};
+const geoStyle=f=>{
+  const tag=((f&&f.properties&&f.properties.tag)||'');
+  return GEO_STYLE[GEO_TAG_STYLE[tag]||'china'];
+};
+let GEO_STATE='idle',SCS=null;
+
+async function loadGeo(){
+  if(GEO_STATE==='loading'||GEO_STATE==='done')return;
+  GEO_STATE='loading';
+  try{
+    const [w,c]=await Promise.all([jget('/api/geo/world',90000),jget('/api/geo/china',90000)]);
+    if(!w||!c||!w.features||!c.features)throw new Error('底图数据为空');
+    drawGeo(w,c);
+    GEO_STATE='done';
+  }catch(e){
+    GEO_STATE='failed';
+    console.warn('geo base map failed',e);
+    toast('国界底图加载失败, 已退回栅格底图',false);
+  }
+}
+
+function drawGeo(w,c){
+  L.geoJSON(w,{pane:'geoBase',
+    style:geoStyle,
+    onEachFeature:(f,ly)=>{
+      const p=f.properties||{};
+      if(p.tag==='disputed'&&p.name)ly.bindTooltip(p.name,{sticky:true});
+    }}).addTo(MAP);
+  L.geoJSON(c,{pane:'geoChina',
+    style:geoStyle,
+    onEachFeature:(f,ly)=>{
+      const p=f.properties||{};
+      if(p.name)ly.bindTooltip(p.name,{sticky:true});
+    }}).addTo(MAP);
+  initSCS(c);
+}
+
+// 南海诸岛插图(官方地图惯例: 主图右下角另置一张南海诸岛小图)
+function initSCS(cn){
+  const el=document.getElementById('scsMap');
+  if(!el||typeof L==='undefined')return;
+  try{
+    SCS=L.map(el,{center:[13.5,113.5],zoom:3.7,zoomSnap:.1,minZoom:3,maxZoom:7,
+      zoomControl:false,attributionControl:false,dragging:false,scrollWheelZoom:false,
+      doubleClickZoom:false,boxZoom:false,keyboard:false,touchZoom:false,fadeAnimation:false});
+  }catch(e){console.warn('scs inset failed',e);return;}
+  const feats=(cn.features||[]).filter(f=>{
+    const p=f.properties||{};
+    return p.adcode==='460000'||p.tag==='dash';   // 海南省(含三沙市) + 十段线
+  });
+  L.geoJSON({type:'FeatureCollection',features:feats},{
+    style:f=>{
+      const p=f.properties||{};
+      if(p.tag==='dash')return GEO_STYLE.dash;
+      return {color:'#ff8b8a',weight:.8,fillColor:'#ff4d4f',fillOpacity:.6};
+    },
+    onEachFeature:(f,ly)=>{const n=(f.properties||{}).name;if(n)ly.bindTooltip(n,{sticky:true});}
+  }).addTo(SCS);
 }
 
 function popupHtml(e){
@@ -716,7 +829,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
   t.classList.add('active');
   ['map','list','reports'].forEach(id=>$('#tab-'+id).hidden=(t.dataset.tab!==id));
-  if(t.dataset.tab==='map'&&MAP_READY)MAP.invalidateSize();
+  if(t.dataset.tab==='map'){if(MAP_READY)MAP.invalidateSize();if(SCS)SCS.invalidateSize();}
   if(t.dataset.tab==='reports')loadReports();
 });
 ['fCat','fRisk','fImpactType','fAction','fStatus','fDays'].forEach(id=>$('#'+id).onchange=renderTable);

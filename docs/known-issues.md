@@ -60,6 +60,20 @@
 
 ### 中 (建议排期修)
 
+#### M54 · fail-open「骨干增强」源连续失败无告警 —— 静默断流没有可见性 (中)
+- 位置: `scripts/run_scan.sh` 的 fetch_eping / fetch_eurlex 挂接点(`|| echo "[WARN] ..."`),
+  及 `fetch_eurlex.py main()` 的 `except Exception` 兜底
+- 现象(2026-11-27 由 M53 引出): 这两个源的设计定位是"骨干增强, 失败不阻塞主取数",
+  失败只打一行 WARN 就返回。结果 M53 那种**结构性故障**(`text=True` 下 stdin 传
+  bytes → 每轮必挂)在生产连跑 7 天, 任何闸门/产物校验/日报都看不见 —— 终检只看
+  「当日入库条数」与 fetch-status.json, 而 fetch-status.json 是**国别内核**的状态,
+  根本不含 ePing/EUR-Lex; EU 来源记录在台账里断档这件事本身没有监控。
+- 影响: 结构性断流与单日抖动在账面上完全等价, 只能靠人翻 scan.log 或"怎么最近
+  没有欧盟的记录"这种随缘发现(M53 正是用户问"今天怎么只有 2 条"才带出来的)。
+- 建议处理: 取数段收尾时对两个骨干源做**连续失败计数**(当日 search-log 或
+  fetch-status.json 里加 `backbone_fail_streak`), ≥2 轮即计入产物校验 MISSING
+  (与 H20 的"失败必须可见"同构); 日报尾注可顺带标注"欧盟面已断流 N 天"。
+
 #### M1 · 合并 patch 不过滤空串, 且 source dict 整体替换抹掉 official_note 审计留痕
 - 位置: `scripts/normalize.py` upsert merge(约 :656-661)
 - 现象: `v not in (None, [], {})` 放过空串 `''` —— 重抽写 `summary_cn: ""` 会覆盖旧摘要;
@@ -694,6 +708,34 @@
   (台湾省 14/香港 9/澳门 2/海南 130/十段线 10) —— 抽稀参数改过头就红字报错。
 - 未做: 未接 `审图号` 官方标准地图服务, 未加比例尺/指北针; 底图数据每月随
   `build_map_geo.py` 重跑更新即可。
+
+### 2026-11-27 · EUR-Lex 发现层断流 7 天: stdin 传参类型错, fail-open 无闸门可见
+
+> 发现路径: 用户问"今天为什么只有 2 条产出"→ 逐环节对账(34 存档 = 10 台账跳过 +
+> 2 入库 + 22 拒收, 全部站得住)→ 顺带查 EU 面 → scan.log 里 11-21~11-27 **连续 7 天**
+> 同一行 `[fetch_eurlex][WARN] 运行失败(不阻塞主取数): 'bytes' object has no
+> attribute 'encode'`。当日 2 条与 EUR-Lex 无关(那 2 条是阿根廷/英国的真政策)。
+
+#### M53 · soap_query 的 stdin 传了 bytes —— `text=True` 要求 str, 生产 Python 当场 AttributeError (高, 已修)
+- 位置: `scripts/fetch_eurlex.py` `soap_query()`
+- 根因: M30(9ad4106, 11-20)把口令改走 stdin 时写成
+  `subprocess.run(cmd, input=body.encode("utf-8"), text=True, ...)` —— `text=True`
+  下 stdin 是 TextIOWrapper, `write(bytes)` 抛 `AttributeError: 'bytes' object has
+  no attribute 'encode'`。异常被 `main()` 的 `except Exception` 吞成一行 WARN,
+  `run_scan.sh` 对骨干增强源 fail-open(设计内), 于是**每天 07:31 准时报错、
+  准备好被所有人忽略**。
+- 生产实证(SSH 现场): 11-20 最后一轮成功(`PD>=2026-11-13 共 310 条, 新存档 12 条`),
+  11-21~11-27 连续 7 轮同一报错; 生产 Python 3.10.12 + curl 7.81.0 回环复现旧写法
+  精确报 AttributeError、新写法 194 字节 stdin 往返 OK(不联网、不带凭据)。
+- 数据损失评估: `WINDOW_DAYS=7`(PD>=今天-7), 部署后下一轮自动补回 11-21 起的
+  全部通报(done-URL 去重防重放); normalize 旧闻窗口同为 7 天 —— **11-29 07:30
+  之前部署可零损失自愈**, 之后再部署, 窗口最老端的通报将按旧闻拒收逐日流失。
+- 修法: `input=body`(str)。回归防线: `FetchEurlexSoapTests` 2 例 ——
+  ①`text=True` 下 stdin 必须是 str 且凭据在请求体里; ②argv 绝不含凭据(M30 契约,
+  `@-` 在场)。selftest 补不了这个: 它只测解析器, 测不到 subprocess 管道。
+- 教训: ①改 subprocess 传参形态必须配**真 subprocess 形态**的回归(记录器断言
+  kwargs 类型即可, 不必联网); ②fail-open 源没有失败可见性 = 静默断流, 见
+  未修复区 M54。
 
 ### 2026-11-20 巡检 · 升级后全仓复审: 13 高危 + 6 中危 + 4 低危当场闭环(23 条)
 

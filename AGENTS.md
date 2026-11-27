@@ -161,6 +161,12 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
   覆盖**；部分渠道失败退出码非 0，且已成功的渠道记进 `.pushed/<日期>.partial`
   （重跑只补失败的，不重复推）。
 - **EUR-Lex 的口令走 stdin**（`--data-binary @-`），不再出现在 curl 的 argv 里。
+  **（2026-11-27 补，M53）**改造当晚 `input` 传了 bytes，与 `text=True` 冲突
+  （bytes 无 `.encode`），生产 EUR-Lex **连续 7 天空转**才被发现 —— `text=True`
+  下 stdin 必须传 **str**。两层教训：①改 subprocess 传参形态必须配**真 subprocess**
+  的回归（selftest 只测了解析器，测不到管道）；②fetch_eping / fetch_eurlex 这类
+  fail-open「骨干增强」源的**连续失败无任何告警**，等于静默断流 —— 失败可见性
+  缺口已记入 known-issues 未修复区（M54）。
 
 ## 取数内核(2026-10-29 起: urlwatch 移植版)
 

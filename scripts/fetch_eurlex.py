@@ -145,7 +145,11 @@ def soap_query(expert_query, page, creds):
            "-H", "SOAPAction: \"%s\"" % SOAP_ACTION,
            "-X", "POST", "--data-binary", "@-", SOAP_ENDPOINT]
     try:
-        p = subprocess.run(cmd, input=body.encode("utf-8"), capture_output=True,
+        # text=True 模式下 input 必须是 str: 传 bytes 会当场抛
+        # AttributeError('bytes' object has no attribute 'encode')。9ad4106 把
+        # 口令改走 stdin 时引入, 生产 11-21~11-27 连续 7 天 EUR-Lex 空转 ——
+        # fail-open 只打一行 WARN, 任何闸门都看不到(known-issues M53)。
+        p = subprocess.run(cmd, input=body, capture_output=True,
                            text=True, errors="replace", timeout=TIMEOUT + 30)
         return p.stdout or ""
     except (OSError, subprocess.SubprocessError):

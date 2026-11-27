@@ -6346,5 +6346,53 @@ class GeoCenterTests(unittest.TestCase):
             self.assertIsNone(self.radar.country_centroid("Uruguay"))
 
 
+class FetchEurlexSoapTests(unittest.TestCase):
+    """M53 回归: soap_query 的 subprocess 契约。
+
+    M30 把口令改走 stdin(--data-binary @-)时, input 传了 bytes 而 text=True
+    要求 str —— 生产 Python 当场 AttributeError('bytes' object has no attribute
+    'encode'), fetch_eurlex 的 except 吞成一行 WARN 后返回 1, run_scan 对它
+    fail-open, EUR-Lex 连续 7 天空转无任何闸门可见(2026-11-21~11-27 生产实证)。
+    selftest 只覆盖解析器, 测不到 subprocess 管道 —— 这里用记录器锁三件事:
+    ① input 必须是 str; ② 请求体带凭据走 stdin, argv 绝不出现(M30 契约);
+    ③ 响应 stdout 原样透传。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import fetch_eurlex as fe
+        cls.fe = fe
+
+    def _run_soap_query(self, recorder):
+        def fake_run(cmd, **kw):
+            recorder["cmd"] = cmd
+            recorder["input"] = kw.get("input")
+            recorder["text"] = kw.get("text")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="<totalhits>3</totalhits>", stderr="")
+        with mock.patch.object(self.fe.subprocess, "run", side_effect=fake_run):
+            return self.fe.soap_query("PD&gt;=20261120", 1, ("ws-user", "s3cret"))
+
+    def test_stdin_input_is_str_and_carries_creds(self):
+        rec = {}
+        out = self._run_soap_query(rec)
+        self.assertEqual(out, "<totalhits>3</totalhits>",
+                         "响应 stdout 必须原样透传给 parse_notices")
+        self.assertTrue(rec["text"], "必须以 text=True 调用(响应按文本解析)")
+        self.assertIsInstance(rec["input"], str,
+                              "M53: text=True 下 stdin 必须传 str, bytes 当场 AttributeError")
+        self.assertIn("ws-user", rec["input"])
+        self.assertIn("s3cret", rec["input"],
+                      "凭据必须出现在 stdin 请求体里(WS-Security 信封)")
+
+    def test_argv_does_not_leak_credentials(self):
+        rec = {}
+        self._run_soap_query(rec)
+        joined = " ".join(rec["cmd"])
+        self.assertNotIn("s3cret", joined, "M30: 口令不得出现在 argv")
+        self.assertNotIn("ws-user", joined, "M30: 用户名不得出现在 argv")
+        self.assertIn("@-", rec["cmd"], "请求体必须经 --data-binary @- 送 stdin")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

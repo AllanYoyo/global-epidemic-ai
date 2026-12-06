@@ -692,6 +692,20 @@
 - 影响: `MEDIA:` 外发路径已堵死(`_hermes_body` + `_media_path_allowed`), 残留影响面仅在卡片/表格。
 - known-issues: **H6-③ 的残留缺口**。
 
+#### L7 · `deploy_update.sh` 只 pull 不重启常驻服务 → webapp 改动**不生效**(面板一直跑旧代码) (低)
+- 位置: `scripts/deploy_update.sh`(只做 fetch/checkout/pull + 装依赖 + 只读自检)
+- 现象: 2026-12-06 部署实证 —— 生产面板是 systemd 常驻服务 `radar.service`
+  (`ExecStart=/usr/bin/python3 webapp/app.py`, `Restart=always`),
+  `deploy_update.sh policy` 跑完 HEAD 已是新 commit, 但**进程不重启就不会加载新代码**:
+  该进程当时已连续运行 10 天(自 2026-11-26 启动)。本次 H4 修的「底图缓存改名」若只 pull,
+  面板会继续跑旧代码 —— 旧代码里底图 bytes 仍会污染地理编码缓存, `/api/events` 仍可能整块 500。
+- 影响: 「拉了代码 = 生产生效」这个假设在有常驻服务的场景下不成立; 面板类改动会**静默不生效**
+  (跑批类是每轮新起进程, 不受影响)。
+- 建议处理: `deploy_update.sh` 末尾加一步「有变更则 `systemctl restart radar.service` 并等健康检查
+  (`/api/summary` 返回 200)」, 或在脚本输出里显式提示「webapp 改动需手动重启面板」。
+- 现状: 本次已手工 `systemctl restart radar.service` 并按 H4 原始顺序验收
+  (`/api/geo/china` 200 → `/api/events` 200), 但**脚本缺口未修**。
+
 #### 文档漂移(低成本可批量修, 低)
 | # | 位置 | 漂移 |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 > 体检沉淀与工单跟踪。本文件登记代码库**已识别但未修复**的问题,按"高/中/低"分档。
 > 修复后从"未修复"移入"已修复"区,保留作为历史与回归参考。
-> 上次体检: **2026-11-20**(升级后全仓复审: 四线并行代码审计(取数编排/抽取/入库合同/投递展示与安全)共报 42 条实证发现, 去重后 **23 条当场闭环(13 高危 / 6 中危 / 4 低危)**、12 条留册; 详见文末「2026-11-20 巡检」小节), 此前 **2026-11-03**(e112315 口径收紧部署后生产验证: 存量清理 46 条实测误标 1 条已挽回, scope_guard 误杀模式与判定缺口入册 M22/M23/C13), 此前 **2026-10-29**(urlwatch 取数内核代码走查: 条件请求/关注面指纹/并发存档/取数闸门四组问题; P0 取数闸门与 P1 存档并发串扰当日修复, P2 陈旧状态文件同批修复, M20 及五项低危项入册), 此前 **2026-10-27**(P4 管线代码走查: 存档配额口径 / 空输入语义 / 研判写回 / 抽取契约四组问题; H19 当日闭环, H20 与 M14-M16 入册), 再此前 **2026-10-24**(全量代码审查: 推送链路 / 扫描编排 / 数据合同与展示层三线并行, 高危 H1/H2/H4/H5 当日修复, 见文末 2026-10-24 小节)。
+> 上次体检: **2026-12-06**(全仓代码走查: 四线并行审计(取数编排/抽取·入库合同/投递展示·安全/运维工具·文档)共报 37 条实证发现, 高危 4 条(H1 配额截断静默丢政策 / H2 裸 url 键判成功永不重试 / H3 主机解析双口径绕过官方域与第三方黑名单 / H4 面板 `_geo_cache` 同名冲突致 `/api/events` 整块 500)**当场闭环**(各配回归用例, 修复前逐条失败), 其余 28 条留册(中危 8 / 低危 5 / 文档漂移 8 / 测试盲区 7); 完整报告 `docs/audit-2026-12-06.md`), 此前 **2026-11-20**(升级后全仓复审: 四线并行代码审计(取数编排/抽取/入库合同/投递展示与安全)共报 42 条实证发现, 去重后 **23 条当场闭环(13 高危 / 6 中危 / 4 低危)**、12 条留册; 详见文末「2026-11-20 巡检」小节), 此前 **2026-11-03**(e112315 口径收紧部署后生产验证: 存量清理 46 条实测误标 1 条已挽回, scope_guard 误杀模式与判定缺口入册 M22/M23/C13), 此前 **2026-10-29**(urlwatch 取数内核代码走查: 条件请求/关注面指纹/并发存档/取数闸门四组问题; P0 取数闸门与 P1 存档并发串扰当日修复, P2 陈旧状态文件同批修复, M20 及五项低危项入册), 此前 **2026-10-27**(P4 管线代码走查: 存档配额口径 / 空输入语义 / 研判写回 / 抽取契约四组问题; H19 当日闭环, H20 与 M14-M16 入册), 再此前 **2026-10-24**(全量代码审查: 推送链路 / 扫描编排 / 数据合同与展示层三线并行, 高危 H1/H2/H4/H5 当日修复, 见文末 2026-10-24 小节)。
 
 ---
 
@@ -580,9 +580,234 @@
 - `webapp/app.py` docstring 提 `RADAR_GENERATE_CMD`, 代码实际读 `RADAR_POLICY_GENERATE_CMD`。
 - 建议处理: 逐条对齐(纯文本, 低风险)。
 
+### 2026-12-06 审计新增(全仓代码走查)· 28 条留册
+
+> 背景: 距上次巡检(2026-11-20, `ab60cc0`)又一轮全仓代码走查 —— 四线并行
+> (取数编排 / 抽取·入库合同 / 投递展示·安全 / 运维工具·文档), 报 37 条实证发现;
+> 高危 4 条(H1-H4)用户拍板**当轮闭环**, 下面 28 条留册(中危 8 / 低危 5 /
+> 文档漂移 8 / 测试盲区 7)。完整报告: `docs/audit-2026-12-06.md`。
+> 留册依据: 改动会动到已明确的产品决策(红线), 或收益不抵风险, 或属于纯文本漂移。
+
+#### M1 · 推送侧「目标集合」被当成「当日全部渠道」→ 阶段 1 撞上既有 `.partial` 时误写终态 `.pushed` (中)
+- 位置: `scripts/push_report.py:807-824`
+- 现象: 上一轮有渠道失败留下 `.partial` 时, 阶段 1(`--review-channel`)实际**一条都没发**,
+  却把 `.pushed` 写成「全部渠道在上一轮成功」、并清空 `.review-pending`; 阶段 2 随后被
+  「已推送过」挡住 → 该渠道整日收不到日报, 批次记绿(rc=0), 审核闸门被清导致扩散死锁。
+- 后果: `.partial` 与 `.pushed` 并存, 状态自相矛盾; `scripts/diagnose_push.py:144-174`
+  只读 `.pushed`/`.review-pending`/范围锁, **不读 `.partial`** → 该状态在排障时完全不可见。
+- 建议处理: 「全部完成」判定改用**当日全部已配渠道集合**而不是过滤后的 `target`;
+  `diagnose_push.py` 补读 `.partial`。
+- known-issues: **M40 的残留缺口**(M40 修了「部分失败写 `.partial`、重跑只补失败的」)。
+
+#### M2 · `--broadcast --force` 撞待审标记 → 全量被静默降级为「只发审阅渠道」，退出码 0 (中)
+- 位置: `scripts/push_report.py:634-636`、`:685`
+- 现象: 广播被待审闸门挡下时只打印不 return 3; `--force` 又把整块闸门跳过 → 只发审阅渠道
+  却 rc=0, 调度方判成功 → 当日钉钉/邮箱**从未收到**日报而批次记绿(与 M24 同形);
+  审阅渠道还多收一份重复日报。
+- 建议处理: 按 AGENTS.md 契约, 广播被待审挡住一律 exit 3; `--force` 只允许覆盖
+  「已推送」锁, 不允许绕过待审闸门。
+- known-issues: **M38 的残留缺口**(M38 只覆盖不带 `--force` 的早退路径)。
+
+#### M3 · `merge_duplicate` 用「信息量」比较 source 字段 → **tier 序数语义倒置**: 官方 tier=1 被 tier=3 覆盖 (中)
+- 位置: `scripts/normalize.py:728-738`(source 按键合并)、`:626-645`(`_richness`/`_pick_richer`)
+- 现象: `tier` 是**序数**(1=官方原文最强, 3=一般媒体仅线索), 但 `_richness` 把 int 当数值大小比
+  → `3.0 > 1.0` → tier=3 胜; 官方 tier=1 永远升不上去; `url` 也按字符串长度比。
+- 影响: 命中「重复抽取」这条生产最高频路径(283 条里 26 条), 污染的是溯源字段本身;
+  按 `verification-rules.md` 组合判定, Tier3 记录「仅线索、不得进入影响研判」→ 合并后记录被降级。
+- 建议处理: `tier` 走「越小越好」的序数比较, 不进 `_richness`; `url` 按「有值优先」而非长度。
+- known-issues: **全新**(M1 讲的是 upsert 路径「source dict 整体替换丢 official_note」)。
+
+#### M4 · `flag_non_policy.py --unmark` 把人工核验结论 `verified` 静默降级为 `unverified`，且不可恢复 (中)
+- 位置: `scripts/flag_non_policy.py:49`、`:50`、`:110`; 对照正确实现 `scripts/flag_food_scope.py:65-74`、`:177`
+- 现象: `--unmark` 一律回落 `unverified` 并清掉 `verification_notes` → 人工核验结论**永久丢失**;
+  该记录随即离开 `risk.py --list-pending`(只查 `verification_status='verified'`)与人工核验队列。
+  `--apply` 又没把 `prev_status` 写进 notes, 信息**不可事后恢复**。
+- 影响: AGENTS.md:148 明写「`--unmark` 会还原标记前的核验状态」—— 该脚本违约。
+- 建议处理: 照 `flag_food_scope.py` 的写法记 `prev_status` 并在 `--unmark` 时还原。
+- known-issues: **全新**。`scripts/test_smoke.py` 的 `--unmark` 回归用例**只测 flag_food_scope**
+  → 这个缺陷长期存活(见 T2)。
+
+#### M5 · 目录页片段按**子串**匹配路径 → `/archived-*` 一类正文页被整条拒收，且 URL 已被标记已处理 → 连带静默丢失 (中)
+- 位置: `scripts/normalize.py:374`(`any(frag in path for frag in LIST_URL_PATH_FRAGMENTS)`)、`:251-286`
+- 现象: 裸子串在整条路径里搜, 没有段边界 → `/archived-fy2026-notice` 命中 `/archive` 被整条拒收。
+  与该表注释自述的「防止误伤常见业务子路径」意图相反。
+- 连带: 抽取段早已把该 URL 写进 `extracted-policy.jsonl` 标记已处理(同 H2 链路)→ 政策既没入库
+  也不会被重抽。
+- 建议处理: 片段匹配改成**路径段边界**比较(`/archive` 只命中整段)。
+- known-issues: **全新**(M11 讲「该拦的没拦」, 本条是「不该拦的拦了」)。
+
+#### M6 · `synth_candidates.py` 遇一行截断 → 整份已有候选清单被丢弃并覆盖写 (中)
+- 位置: `scripts/synth_candidates.py:91-94`、`:103-106`、`:124`
+- 现象: 整份列表推导 + 一行坏 JSON → 整份抛错 → except 吞掉只打一行 WARN → 覆盖写。
+  模块头承诺「**只做无损搬运**」「已有条目**原样保留**」; WARN 文案「忽略其内容」低估了后果。
+- 影响: 下游 `run_scan.sh` 的 `CAND_N` 与「对照 candidates.jsonl 找漏条」都会跟着少。
+- 建议处理: 逐行解析, 坏行跳过并留痕, 其余行原样保留。
+- known-issues: **全新**。
+
+#### M7 · 抽取端「裸 url」与入库端「可溯源硬要求」之间缺一道对齐闸 (中 · 与 H2 同源, 已随 H2 闭环)
+- 位置: `scripts/extract_records.py` `validate()` / `scripts/normalize.py` `validate()`
+- 现象: 抽取端放行顶层 `url`, 入库端只认 `source.url` → 两端口径不一致, 是 H2 的**根因**。
+- 状态: **2026-12-06 随 H2 一并闭环**(顶层 url 归位到 source.url + `done_urls` 与之对齐),
+  另加「两端口径对齐」的回归用例锁死; 此条保留作口径说明。
+
+#### M8 · `push_scope.py` / `push_report.py` 的 `--date` 无格式校验 → 可在数据目录之外创建文件 (中)
+- 位置: `scripts/push_scope.py:199-201`(`scope_path`)、`scripts/push_report.py:375`/`:378`/`:380`
+- 现象: `--date` 直接拼进文件路径, 无 `YYYY-MM-DD` 校验; `os.path.join` 遇到 `../..` 正常拼接
+  → 路径逃出 `data/reports/.push-scope/`。隔离实证: `push_scope.py --date "../../victim/evil"
+  --broadcast --source manual:t` → rc=0 且越界文件真的落地(前提: 目标目录已存在; 目录不存在时
+  抛裸 `FileNotFoundError` traceback)。
+- 边界: 删除受 `.lock/.flag/.partial` 后缀限制, **删不到任意文件**; 写入内容仅
+  `scope=`/`source=`/`declared_at=` 三行。真实危害面有限, 但这是「红线级闸门」的输入面无校验。
+- 建议处理: 加一道 `YYYY-MM-DD` 校验(顺带消掉裸 traceback)。
+- known-issues: **全新**。
+
+#### L1 · `policy_fetch.FETCH_TIMEOUT = 15` 是**死代码** —— 实际传给 `http_get_full` 的是 30 (低)
+- 位置: `scripts/policy_fetch.py` `make_transport()` / `fetchlib/urljob.py` `UrlJob.retrieve`
+- 现象: `UrlJob.retrieve` 用 `self.timeout or DEFAULT_TIMEOUT`(30) 再位置传给 transport →
+  `timeout_ or timeout` 里 30 恒真。降级链再乘 3, 单 URL 最坏 ≈210s。
+- 影响: **U4 登记的数字前提(15s/45s)全部不成立**, 按 U4 原文去改会改错方向。
+- 建议处理: 统一超时常量的传递口径, 并更正 U4 的数字。
+
+#### L2 · `fetch-status.json` 不含 `capped` 键 → 「触顶停止」提示永远打印不出来 (低)
+- 位置: `scripts/policy_fetch.py` 状态汇总
+- 现象: 运维只能翻 `search-log.md` 才知道当日触顶。
+- 建议处理: 状态文件补 `capped` 字段。
+
+#### L3 · 触顶判定是**跨脚本中文字符串契约**(`"[拒绝]" in out`), 且 `subprocess.run(text=True)` 未带 `errors="replace"` (低)
+- 位置: `scripts/policy_fetch.py` 的 `[拒绝]` 分支
+- 现象: 非 UTF-8 locale 下解码失败会让触顶被误判成「collect 崩了」(本地 Windows/GBK 已实测到
+  reader 线程 `UnicodeDecodeError`, stdout 变空)。
+- 影响: 生产是 Linux/UTF-8, **今天不构成生产缺陷**, 但契约脆弱。
+- 建议处理: 改用退出码/结构化信号判定触顶, 不靠中文子串。
+
+#### L4 · `build_map_geo.py --check` 只打印 gzip 体积、不断言 → M52 的真实复发形态防不住 (低)
+- 位置: `scripts/build_map_geo.py` `check()`
+- 现象: 实测把产物体积放大 20 倍后 `check()` 仍返回 True; M52 的复发形态(抽稀不够 → 体积回涨 →
+  劣化链路拉不完 → 红色中国不出现)没有防线。
+- 建议处理: `check()` 对体积设上限断言。**注: 本条为子代理实证, 未独立复核。**
+
+#### L6 · `source.url` 含换行可原样入库 → 钉钉/企业微信卡片与 Markdown 日报表格被伪造新行 (低)
+- 位置: `scripts/normalize.py` 入库校验
+- 现象: `urlsplit` 会先剥掉 `\r\n\t` 再解析, 校验通过但原串入库。
+- 影响: `MEDIA:` 外发路径已堵死(`_hermes_body` + `_media_path_allowed`), 残留影响面仅在卡片/表格。
+- known-issues: **H6-③ 的残留缺口**。
+
+#### 文档漂移(低成本可批量修, 低)
+| # | 位置 | 漂移 |
+|---|---|---|
+| D1 | `docs/event-schema.md:13` | 把「食品/饲料添加剂与原料准入」列进记录范围, 与 `prompts/policy-extraction.md:29-48` 的红线相反 |
+| D2 | `docs/verification-rules.md:23` | 写「入库即降级」, 实际是**整条拒收不入库**(C11 的同步漏项) |
+| D3 | `docs/verification-rules.md:28` | 要求 `verified` 必须 `checked_urls` 非空 —— `normalize.validate()` **不校验**该字段 |
+| D4 | `docs/event-schema.md:21` | event_id 公式漏了首段字面量 `policy`, 照文档算出的 sha1 与实际不符 |
+| D5 | `AGENTS.md:258` | 「无测试套件」已过时(实有 412 + 45 例, 全绿) |
+| D6 | `config/crontab.example:4` | 「服务器时区应为 Asia/Shanghai」与 AGENTS.md/normalize.py 的「生产 VPS 是 Etc/UTC, 脚本内固定东八区」矛盾, 会误导运维去改时区 |
+| D7 | `skills/global-policy-search/SKILL.md:63` | 「兽药与违禁物质」缺 prompt 里的 ⚠️ 限定(缺了会把兽药残留当可收主题) |
+| D8 | `docs/known-issues.md` U12 子项 | 「推送前自动补 Word」已实际闭环(两个 Skill 现写相反口径), 应从「未修复」区移出 |
+
+#### 测试盲区(低)
+| # | 缺口 |
+|---|---|
+| T1 | **`build_map_geo` 在 457 例里 0 处引用** → M52 复发防线零回归保护(含体积方向) |
+| T2 | `--unmark` 用例只测 `flag_food_scope`, 未参数化到 `flag_non_policy` → M4 长期存活 |
+| T4 | 目录页片段匹配没有「`/archived-*` 正文页不得误杀」用例 → M5 无防 |
+| T5 | `synth_candidates` 只喂格式正确的 jsonl → M6 无防 |
+| T6 | 推送侧没有「`.partial` 存在时阶段1 不得写终态 `.pushed`」「`--broadcast --force` 撞待审须 rc=3」用例 → M1/M2 无防 |
+| T8 | 412 例共用一个模块级临时目录, 其中 3 个用例使用**完全相同**的路径 `TMP/raw/2026-11-18`, 各自 `shutil.rmtree` 清理 → 顺序依赖隐患面 |
+| T9 | `push_scope` / `push_report` 没有「`--date` 非法格式必须拒绝(rc≠0 且不写任何文件)」用例 → M8 无防 |
+
+> T3(抽取端 URL 键位无防)与 T7(`_source_host` 与 urlsplit 一致性无防)已随
+> 2026-12-06 的 H2/H3 闭环补上, 见「已修复」区。
+
 ---
 
 ## 已修复 (历史)
+
+### 2026-12-06 · 代码审计四条高危当场闭环(H1-H4)
+
+> 发现路径: 距上次巡检(2026-11-20)又一轮全仓代码走查, 四线并行审计(取数编排 /
+> 抽取·入库合同 / 投递展示·安全 / 运维工具·文档), 报 37 条实证发现; 高危 4 条用户
+> 拍板当轮闭环。完整报告 `docs/audit-2026-12-06.md`。四条里有**三条的形态是
+> 「静默丢政策且全程无痕」** —— 与本仓库反复吃过的那类事故(H20 / M19 /
+> 2026-11-20 的截断消失)同形。全部改动均有隔离实证 + 回归用例, 修复前新用例
+> 逐条失败(14 例), 修复后 412 + 45 全绿。
+
+#### H1 · 单源配额截断 → 快照照常提交 → 窗内政策被**永久排除**，日志零留痕 (高 · 已修)
+- 位置: `scripts/policy_fetch.py` `process_source()`(验日期阶段 / 配额 `break` / `_commit_snapshots()`)
+- 现象: 验日期阶段对候选文章页做 `judge_url(..., defer_save=True)`, 其 `pending_save`
+  被收进 `pendings`; 这些文章页随后**没抢到单源配额**(默认 `max_per_source=2`),
+  但 `_commit_snapshots()` 把**全部** `pendings` 一律提交 → 未存档的文章页被标记成「已见」→
+  下一轮源被重驱时判 `unchanged` → 直接踢出候选池 → **永远进不了存档**。
+  隔离实证: 第 1 轮存档两条带日期条目, 两篇无日期线索的文章「快照已提交但从未进候选清单」;
+  再跑 5 轮(列表页每轮都变、源每轮都被重驱)它们**始终没回到候选池**。
+  事后从台账侧**无法发现**(没进库 = 没痕迹), 而源状态仍是 `changed`, 看起来完全健康。
+- 修法: 把快照语义收紧为「这个 URL 的当前内容我处理完了」——
+  ①只提交**真正存档过**(`archived_urls`)与**明确不会再被存档**(日期在窗外且在过去 /
+  日期读不出, `expired_urls`)的候选快照; ②**窗内却没抢到配额**的候选快照**不提交**;
+  ③**配额截断时入口页快照一并作废** → 下一轮入口页按旧凭据拿回 200 全文 → 本源被重新
+  驱动 → 被挤掉的候选重驱补上(这是 H1 的第二个半边: 否则入口页 304 → 整源跳过 →
+  候选仍永久出局); ④未来日期(`d > today`)刻意**不提交**快照(将来会进窗);
+  ⑤`[拒绝]`(全局触顶)分支同样按截断语义处理(仍**不**记本源失败、不进 `sources_dead`,
+  符合 AGENTS.md 契约); ⑥截断补一行留痕(`| 配额截断 | 单源上限 N 已满, 未存档候选留待下轮重驱 |`)
+  —— 旧行为是**零留痕**。
+- 影响: 修复后「快照已提交但从未进候选清单」计数为 0(修复前为 2), 被挤掉的候选在下一轮
+  正常进池并被存档; 触发面是「当天有 ≥2 条新条目」的源, 也就是绝大多数活跃源。
+- 回归防线: `scripts/test_fetchlib.py` 新增 `QuotaTruncationSnapshotTests` 3 例(修复前逐条失败)。
+
+#### H2 · 抽取端把「URL 键不叫 `source_url`」当成功 → URL 被标记已处理 → 入库端拒收 → **政策静默丢失且永不重试** (高 · 已修)
+- 位置: `scripts/extract_records.py` `validate()` 与 `done_urls()`
+- 现象: prompt 里同时出现两种写法 ——【存档元信息】是 `url=%s`, 输出模板是
+  `source_url=<存档URL>`。模型照抄元信息块(或写成 `URL: https://…`, `parse_kv_output` 的
+  `k.lower()` 会把它变成 `url`)时 URL 落在**顶层**: 抽取端闸门 `src.get("url") or
+  rec.get("url")` 接受它 → 判**成功**; `done_urls` 又恰好认顶层 url → 把这条
+  **永远无法入库**的记录标记成「已成功处理」。两个口子方向相反。
+  隔离实证: 第 1 轮 `n_ok=1 n_fail=0`, 落盘记录 `source` 里**无 url** → 入库端 validate 报
+  「source.url 必填」; `done_urls` 已标记该 URL; 第 2 轮 LLM 调用 **0 次** → 该政策当天消失,
+  `search-log.md` 里**没有失败行**, 日报呈现为「今日无新增」。
+- 修法: ①顶层 `url` **归位**到 `source.url`(顶层是模型自由书写的, 必须与 `source_url`
+  走完全相同的反幻觉校验 —— 与存档不符照样拒收重试), 归位后清掉顶层 `url`
+  (两处并存时 `done_urls` 会把两条都标记已处理, 另一个 URL 就再也抽不到了);
+  ②`done_urls` 的 `extracted-policy.jsonl` **只认 `source.url`**(与入库端一致);
+  `rejected-policy.jsonl` 的顶层 `url` 保持不变(拒收台账按 URL 索引, 是它自己的正确格式)。
+- 影响: 三种 URL 写法(模板 `source_url=` / 照抄元信息 `url=` / 自然语言 `URL:`)现在
+  全部归位并通过入库端校验, 第 2 轮不再重抽; 修复前它们都是「判成功 → 入库拒收 → 永不重抽」。
+- 回归防线: `scripts/test_smoke.py` 新增 `ExtractionUrlKeyTests` 5 例(含端到端:
+  落盘记录能被 `normalize.validate` 接收且被标记已处理)。
+
+#### H3 · 主机解析两套口径 → 官方域白名单与第三方黑名单**双双**被绕过 (高 · 已修)
+- 位置: `scripts/normalize.py` `_source_host()`
+- 现象: `_source_host` 手搓 `split("//")[1].split("/")[0].split("@")[-1]`, 把 query/fragment
+  里的 `@` 当成 userinfo 分隔符 → `https://eurlexa.com?ref=@wto.org` 被解析成 `wto.org`;
+  而同一函数下一行的 scheme/netloc 校验用的却是 `urlsplit` —— 同一串 URL 两个解析器给出
+  **不同的 host**, 所有基于 host 的闸门用的都是错的那个。`eurlexa.com` 是
+  `THIRD_PARTY_HINTS` 里明确列名的 EUR-Lex 商业镜像, 却能以 **tier=1 + verified**
+  落进台账(直接违反 AGENTS.md 与 event-schema 的「可溯源硬要求」)。
+- 修法: `_source_host` 改用 `urllib.parse.urlsplit(url).hostname` —— 正确剥离 userinfo
+  (`user@host` → host)与 query/fragment(`?a=@b` 里的 @ 不参与), 且已小写; 保留旧的
+  fail-closed 语义(解析不出主机名就返回空串, 调用方据此拒收, 不给「无 scheme 就能绕过
+  两道闸门」留口子)。
+- 影响: 三个绕过 URL(query 藏 @ / fragment 藏 @ / 第三方域藏 @)全部被拒收并降 tier 3;
+  真 userinfo 形态 `https://eurlexa.com@wto.org/x` 正确解析为 `wto.org`(真 host)。
+- 回归防线: `scripts/test_smoke.py` 新增 `SourceHostParsingTests` 4 例(含「不得把对的改坏」
+  的 userinfo / fail-closed 守卫)。
+
+#### H4 · 面板 `_geo_cache` 变量名冲突 → 磁盘地理缓存彻底失效 + `/api/events` 整块 500 + geocache.json 被写坏 (高 · 已修)
+- 位置: `webapp/app.py`(地理编码缓存哨兵 / 底图 geojson 进程内缓存 / `_load_geo_cache` /
+  `_save_geo_cache` / `api_geo`)
+- 现象: 2026-11-26 的 M52 底图提交新增了第二个 `_geo_cache = {}`, 覆盖了地理编码缓存的
+  `None` 哨兵 → ①`_load_geo_cache()` 的「是 None 就读盘」分支**永不成立** → 磁盘
+  `geocache.json` 从不被读(进程重启后所有非内置表国家重新走在线查询); ②`_save_geo_cache()`
+  用同一个 dict 覆盖写盘, 历史条目被静默丢弃; ③`/api/geo/*` 往这个 dict 里塞 **bytes** →
+  下一个�有国家走在线命中 → `json.dump` 撞 bytes → **TypeError → 整个 `/api/events` 500**
+  (不是单条隔离)。隔离实证: `GET /api/geo/china` → 200, 紧接着 `GET /api/events` → **500**;
+  不请求底图直接取 → 200。故障形态与 2026-11-21「地图无法显示」那次一模一样(台账+地图全空),
+  只是这次是硬 500。
+- 修法: **双重修复** —— ①改名治本: 底图进程内缓存 `_geo_cache` → `_geojson_cache`,
+  `api_geo` 改用它; ②落盘加固防复发: `_load_geo_cache()` 只留 `[lat, lon]` 形态条目,
+  `_save_geo_cache()` 只序列化坐标形态条目并把落盘异常包成一行 WARN(缓存只是加速手段,
+  丢了只是下次重查, 不该带走接口)。
+- 影响: `/api/events` 从 500 回到 200, 磁盘 geocache 恢复可读, bytes 不再污染落盘。
+- 回归防线: `scripts/test_smoke.py` 新增 `GeoCacheSeparationTests` 4 例(含端到端:
+  先请求底图再请求 `/api/events` 必须 200)。
 
 ### 2026-11-21 · 生产端面板地图整块无法显示: 大响应 × 劣化传输路径 × 前端零兜底
 

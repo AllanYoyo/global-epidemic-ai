@@ -201,6 +201,18 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
     注意: 事务作废后, 下一轮重驱时**本轮已存成的候选会被再存一份**(collect.py
     不按 URL 去重, 只按当日条数配额; 重复存档多占配额, 但抽取段按 URL 去重
     (extract_records.done_urls), 不会重复烧 LLM 调用)。
+
+    **快照的语义边界(2026-12-06 修 H1)**: 快照的含义是「这个 URL 的当前内容我
+    已经处理完了」。旧实现在本源处理结束时**一律提交全部 pendings** —— 包括那些
+    「判定了 new/changed 但**没抢到单源配额**、根本没存档」的候选文章页。它们因此
+    被标记成「已见」→ 下一轮源被重新驱动时判 unchanged → 直接踢出候选池 →
+    **窗内政策被永久排除**(静默丢政策, 日志零留痕)。现在改成:
+      · 只提交**真正存档过**的候选快照(存档过 = 内容已被 collect 落盘, 不该再取);
+      · 被配额挤掉的候选快照**不提交** → 下一轮重新判定, 还有机会进池;
+      · **发生了配额截断**时, 入口页快照也一并作废 → 下一轮入口页按旧凭据拿回
+        200 全文 → 本源被重新驱动(否则入口页 304 → 整源跳过 → 候选仍被永久排除);
+      · 明确过期(发布日期在窗口之外且在过去)的候选仍提交快照 —— 它永远不会再进
+        窗, 反复重取只是白烧带宽(旧取数器每轮重下全部文章页, 就是这个代价)。
     """
     res = SourceResult(sid, en)
     cache = ctx['cache']
@@ -209,6 +221,8 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
                   or ctx['attention_filter'])
 
     pendings = []
+    archived_urls = set()      # 本源本轮**真正存档成功**的 URL(快照可提交)
+    expired_urls = set()       # 判定为「不会再被存档」的 URL(快照可提交)
 
     def _keep(judged):
         # 本源事务: 所有 new/changed 判定的快照都攒着, 最后统一提交
@@ -217,13 +231,28 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
         return judged
 
     # ---- 入口页: 条件请求 + 关注面指纹 ----
-    entry = _keep(runner.judge_url(cache, entry_url, fetch_fn, attention_filter=attention,
-                                   job=make_job(transport, entry_url), source_id=sid,
-                                   defer_save=True))
+    entry = runner.judge_url(cache, entry_url, fetch_fn, attention_filter=attention,
+                             job=make_job(transport, entry_url), source_id=sid,
+                             defer_save=True)
 
-    def _commit_snapshots():
+    def _commit_snapshots(truncated=False):
+        """提交本源快照。
+
+        **快照 = 「这个 URL 的当前内容我处理完了」**。提交条件因此收紧为:
+          · **存档成功** → 提交(内容已落盘, 下一轮不该再取, 更不该再存档一次);
+          · **不会再被存档**(日期在窗外且在过去 / 日期读不出) → 提交(重复重取只是
+            白烧带宽; 页面内容变了指纹会变, 照样重新判定);
+          · **在窗内却没抢到配额** → **不提交**(H1: 提交了 → 下轮判 unchanged →
+            踢出候选池 → 窗内政策被永久排除);
+        入口页: 发生了截断时**一并作废** —— 否则下一轮入口页 304/未变 → 整源跳过
+        → 没存上的候选连重新驱动的机会都没有(这正是 H1 的第二个半边)。
+        """
         for judged in pendings:
-            judged.commit_pending()
+            url = judged.url
+            if url in archived_urls or url in expired_urls:
+                judged.commit_pending()
+        if not truncated and entry.pending_save is not None:
+            entry.commit_pending()
 
     res.http = entry.http_status or (200 if entry.status in ('new', 'changed') else 0)
 
@@ -256,6 +285,13 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
         d = fetch_pages.page_publish_date(art.body or '')
         if d and fetch_pages.in_window(d, today):
             fetched[href] = (art, anchor, d)
+        elif d is None or d < today:
+            # 日期读不出 / 日期在过去且已出窗 → 这条不会进候选池(内容定死, 换轮次
+            # 也读不出别的结果) → 快照可提交(重复重取只是白烧带宽)。
+            # 页面内容变了指纹会变, 照样重新判定。
+            expired_urls.add(href)
+        # d > today(未来日期): 快照**不提交** —— 它将来会进窗, 提交了就永久出局
+        # (与 H1 同一类丢失, 不能重演)
 
     # ---- 候选池: 列表页带窗内日期的 + 文章页验过的, 按日期倒序 ----
     pool = []
@@ -267,10 +303,18 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
 
     took = 0
     archive_failed = False
+    truncated = False
+    trunc_reason = ""
     for href, anchor, d in pool:
         if took >= ctx['max_per_source']:
+            # 单源配额截断: 池里还有没存上的窗内候选 → 它们的快照不许提交,
+            # 入口页快照也不许提交(否则下一轮整源跳过 → 候选永久出局)
+            truncated = True
+            trunc_reason = "single"
             break
         if ctx['max_total'] and ctx['already'] + ctx['archived'] >= ctx['max_total']:
+            truncated = True
+            trunc_reason = "total"
             res.log.append("| %s | 跳过 | 当日存档已达上限 %d |" % (sid, ctx['max_total']))
             break
 
@@ -291,8 +335,11 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
                 res.log.append("| %s | 拒收 | %s |" % (sid, _clean(out)[:60]))
                 res.log.append("| (全局) | 停止 | 当日存档触顶(collect 拒收) |")
                 ctx['capped'] = True
-                # 触顶是全局预算条件, 不是本源失败 → 照常提交, 下轮不必重驱本源
-                _commit_snapshots()
+                # 触顶是全局预算条件, **不是本源失败** → 本源不记失败、不进 sources_dead。
+                # 但它同样是「配额截断」: 还有窗内候选没存上 → 它们的快照不提交、
+                # 入口页快照也作废(否则下一轮整源跳过 → 这批候选永久出局, H1 同族)。
+                truncated = True
+                _commit_snapshots(truncated=True)
                 return res
             # 非触顶的 rc≠0 = collect.py **自己崩了**(未捕获异常 → 退出码 1;
             # collect.py 的带内非零退出只有触顶与参数冲突, 后者本调用方不会触发)。
@@ -312,6 +359,7 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
         with ctx['archive_lock']:
             ctx['archived'] += 1
         took += 1
+        archived_urls.add(href)   # 真的存档了 → 它的快照可以提交(H1)
         res.archives.append({'url': href, 'title': anchor, 'publish_date': d})
         res.log.append("| %s | 存档 | %s %s |" % (sid, d, href[:70]))
         _append_candidate(ctx, {
@@ -329,11 +377,20 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
         # 重驱, 失败的那条候选自动补上。源记失败, 不许伪装成「未变」。
         res.status = 'error'
         return res
+    if truncated:
+        # 单源配额截断: 池里还有没存上的窗内候选 → 本源事务作废(入口页快照不提交)
+        # → 下一轮入口页按旧凭据拿回 200 全文 → 本源被重新驱动 → 那批候选重驱补上。
+        # 留痕: 这条以前是**零留痕**(源状态仍是 changed, 看起来完全健康)。
+        if trunc_reason == "total":
+            res.log.append("| %s | 配额截断 | 当日总上限已满, 未存档候选留待下轮重驱 |" % sid)
+        else:
+            res.log.append("| %s | 配额截断 | 单源上限 %d 已满, 未存档候选留待下轮重驱 |"
+                           % (sid, ctx['max_per_source']))
     if took == 0:
         res.log.append("| %s | 无窗口内条目 | 链接 %d, 列表页带窗内日期 %d, 文章页验证通过 %d |"
                        % (sid, len(links), len(confirmed), len(fetched)))
     res.status = 'changed' if took else 'unchanged'
-    _commit_snapshots()
+    _commit_snapshots(truncated=truncated)
     return res
 
 

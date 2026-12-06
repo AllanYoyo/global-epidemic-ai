@@ -625,6 +625,130 @@ class PolicyFetchTests(unittest.TestCase):
         self.assertTrue(data['per_source'], "per_source 应有逐源明细")
 
 
+class QuotaTruncationSnapshotTests(unittest.TestCase):
+    """H1 回归(2026-12-06 审计): 单源配额截断不得提交**未存档候选**的快照。
+
+    快照的语义是「这个 URL 的当前内容我处理完了」。旧实现在本源处理结束时
+    **一律提交全部 pendings** —— 包括那些「判定了 new/changed 但**没抢到单源
+    配额**、根本没存档」的候选文章页。它们因此被标成「已见」→ 下一轮源被重新
+    驱动时判 unchanged → 直接踢出候选池 → **窗内政策被永久排除**
+    (静默丢政策, 日志零留痕)。
+
+    真实触发形态: 列表页里两条**带日期**的条目(日期新、排前面)占满单源配额,
+    两条**无日期线索**的文章候选(日期在文章页正文里, 稍旧)被挤掉。
+
+    修法(policy_fetch.process_source): 快照只提交「真正存档过」与「明确不会再被
+    存档(过期 / 日期读不出)」的候选; **配额截断时入口页快照一并作废** → 下一轮
+    入口页拿回 200 全文 → 本源被重新驱动 → 被挤掉的候选重驱补上。
+    """
+
+    BASE = "https://quota-h1.example.gov/"
+
+    def setUp(self):
+        self.date = "2026-12-06"
+        self.tmp = tempfile.mkdtemp(prefix="radar-quota-")
+        self._old_data_dir = policy_fetch.DATA_DIR
+        policy_fetch.DATA_DIR = self.tmp
+        os.environ["EPIDEMIC_DATA_DIR"] = self.tmp
+        os.environ["EPIDEMIC_FETCH_DB"] = os.path.join(self.tmp, "fetch.db")
+
+        self.entry = self.BASE + "news/"
+        self.dated_a = self.BASE + "news/list-dated-a.html"
+        self.dated_b = self.BASE + "news/list-dated-b.html"
+        self.undated_x = self.BASE + "news/undated-x.html"
+        self.undated_y = self.BASE + "news/undated-y.html"
+
+        def page(text):
+            return ("<html><body>%s</body></html>" % text).encode("utf-8")
+
+        self.pages = {
+            # 锚文本刻意用 ASCII: 锚文本会进 collect.py 的 --title, 落进它打印的
+            # 落盘路径; 本机(Windows)默认 GBK 解码不了 UTF-8 的中文 stdout →
+            # subprocess 的 reader 线程抛 UnicodeDecodeError(归档本身不受影响,
+            # 只是 stdout 变空)。生产是 Linux/UTF-8, 不受影响; 测试里避开噪音。
+            self.entry: page(
+                '<a href="/news/list-dated-a.html">Notice A 2026-12-06</a>'
+                '<a href="/news/list-dated-b.html">Notice B 2026-12-06</a>'
+                '<a href="/news/undated-x.html">Undated notice X</a>'
+                '<a href="/news/undated-y.html">Undated notice Y</a>'),
+            self.dated_a: page("日期 2026-12-06 检疫措施A"),
+            self.dated_b: page("日期 2026-12-06 检疫措施B"),
+            # 无日期线索的两篇: 文章页正文里的日期在窗内但稍旧, 排序后抢不到配额
+            self.undated_x: page("日期 2026-12-01 检疫措施X"),
+            self.undated_y: page("日期 2026-12-01 检疫措施Y"),
+        }
+        self.sources = [("priority_1", "测试国", "Testland", "quota-src", self.entry)]
+
+    def tearDown(self):
+        policy_fetch.DATA_DIR = self._old_data_dir
+        os.environ["EPIDEMIC_DATA_DIR"] = TMP
+        os.environ["EPIDEMIC_FETCH_DB"] = os.path.join(TMP, "fetch.db")
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self):
+        transport = make_transport(self.pages, etag='"v1"')
+        probe = [(s[3], 200, "ok", "", s[4]) for s in self.sources]
+        with mock.patch.object(policy_fetch.scan_targets, "_pick", return_value=self.sources), \
+             mock.patch.object(policy_fetch.probe_channels, "probe", return_value=probe):
+            return policy_fetch.run(self.date, max_per_source=2, max_total=0,
+                                    transport=transport)
+
+    def _snapshot_committed(self, url):
+        """该 URL 的快照是否已提交落库(未提交 → 下一轮会重新判定)。"""
+        cache = SQLiteCacheStorage(policy_fetch.fetch_db_path())
+        try:
+            _body, sha1, _ts = cache.load_body(url)
+            return sha1 is not None
+        finally:
+            cache.close()
+
+    def _candidates(self):
+        path = os.path.join(self.tmp, "raw", self.date, "candidates.jsonl")
+        urls = []
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        urls.append(json.loads(line)["url"])
+        return urls
+
+    def test_truncated_candidate_snapshot_not_committed(self):
+        """没抢到配额的候选: 快照不得提交(提交了 → 下轮 unchanged → 永久出局)。"""
+        summary, logs = self._run()
+
+        self.assertEqual(summary["archives"], 2, "两条带日期的条目应抢到配额")
+        self.assertFalse(self._snapshot_committed(self.undated_x),
+                         "未存档候选的快照被提交了 → 下一轮会被判 unchanged 而永久出局")
+        self.assertFalse(self._snapshot_committed(self.undated_y),
+                         "未存档候选的快照被提交了 → 下一轮会被判 unchanged 而永久出局")
+        self.assertTrue(self._snapshot_committed(self.dated_a),
+                        "真正存档过的候选才允许提交快照")
+        self.assertTrue(self._snapshot_committed(self.dated_b),
+                        "真正存档过的候选才允许提交快照")
+
+    def test_truncation_discards_entry_snapshot(self):
+        """配额截断时入口页快照一并作废 → 下一轮本源被重新驱动。"""
+        _summary, logs = self._run()
+        self.assertFalse(self._snapshot_committed(self.entry),
+                         "截断时入口页快照必须作废, 否则下轮 304 → 整源跳过 → 候选永久出局")
+        self.assertTrue(any("配额截断" in l for l in logs),
+                        "配额截断必须留痕(旧行为是零留痕, 源状态看起来完全健康): %s" % logs)
+
+    def test_truncated_candidates_archived_next_round(self):
+        """截断后下一轮: 被挤掉的候选必须能进候选池并被存档。"""
+        self._run()
+        self.assertNotIn(self.undated_x, self._candidates(),
+                         "第一轮不该存下它们(配额被占满)")
+
+        summary, _logs = self._run()
+        cands = self._candidates()
+        self.assertIn(self.undated_x, cands, "被挤掉的候选必须在下一轮被重驱补上")
+        self.assertIn(self.undated_y, cands, "被挤掉的候选必须在下一轮被重驱补上")
+        self.assertGreaterEqual(summary["archives"], 2)
+        self.assertTrue(self._snapshot_committed(self.undated_x))
+        self.assertTrue(self._snapshot_committed(self.undated_y))
+
+
 class SourceOptionsTests(unittest.TestCase):
     """逐源关注面链(sources.yaml 的可选 attention_filter)。"""
 

@@ -189,14 +189,28 @@ THIRD_PARTY_HINTS = (
 
 
 def _source_host(url):
-    """从 URL 取主机名(小写); 无法解析时返回空串。"""
+    """从 URL 取主机名(小写); 无法解析时返回空串。
+
+    **必须用 urlsplit 真解析**(2026-12-06 审计 H3 修复): 原来手搓
+    `split("//")[1].split("/")[0].split("@")[-1]` 把 query/fragment 里的 `@`
+    当成了 userinfo 分隔符 —— `https://eurlexa.com?ref=@wto.org` 被解析成
+    `wto.org`, 于是**官方域白名单与第三方黑名单双双被绕过**(eurlexa.com 是
+    THIRD_PARTY_HINTS 里明确列名的 EUR-Lex 商业镜像, 却能以 tier=1+verified
+    入库)。而同一函数下一行的 scheme/netloc 校验用的就是 urlsplit —— 同一串
+    URL 两个解析器给出不同的 host, 所有基于 host 的闸门用的都是错的那个。
+
+    urlsplit 的 hostname: 只取 netloc 的 host 部分, 正确剥离 userinfo
+    (`user@host` → host) 与 query/fragment(`?a=@b` 里的 @ 不参与), 且已小写。
+    保留旧的 fail-closed 语义: 解析不出主机名就返回空串(调用方据此拒收,
+    不给"无 scheme 就能绕过两道闸门"留口子)。
+    """
     if not isinstance(url, str) or "//" not in url:
         return ""
     try:
-        host = url.split("//", 1)[1].split("/", 1)[0]
-    except IndexError:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
         return ""
-    return host.split("@")[-1].split(":")[0].strip().lower()
+    return host.strip().lower()
 
 
 def _normalize_tier(value):

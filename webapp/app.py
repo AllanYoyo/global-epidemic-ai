@@ -74,15 +74,31 @@ def _load_geo_cache():
             raw = {}
         # 历史遗留的 None 条目直接丢弃: 旧版把它们当结果存了下来, 命中即
         # "该国永远没有坐标"。丢弃后本轮起自动重查或落到内置质心表。
-        _geo_cache = {k: v for k, v in raw.items() if v is not None}
+        # 只留**坐标形态**的条目([lat, lon]): 这个 dict 只装坐标, 混入别的
+        # 类型(底图 bytes 之类)会让落盘 json.dump 崩掉, 崩在 /api/events 的
+        # 请求线程里就是整个接口 500(2026-12-06 审计 H4 的教训)。
+        _geo_cache = {k: v for k, v in raw.items()
+                      if isinstance(v, (list, tuple)) and len(v) == 2}
     return _geo_cache
 
 
 def _save_geo_cache():
-    os.makedirs(os.path.dirname(GEO_CACHE), exist_ok=True)
-    with open(GEO_CACHE, "w", encoding="utf-8") as f:
-        json.dump({k: v for k, v in _geo_cache.items() if v is not None},
-                  f, ensure_ascii=False)
+    """把内存里的坐标缓存落盘。
+
+    **只序列化坐标形态的条目**(2026-12-06 审计 H4 修复): 原来这里把整个 dict
+    交给 json.dump, 而该 dict 曾被底图接口塞进 geojson **bytes** → TypeError
+    抛在 /api/events 的请求线程 → 整个接口 500。现在即使将来又有别的类型混进
+    来, 也只丢那一条, 不影响接口可用。
+    """
+    payload = {k: list(v) for k, v in _geo_cache.items()
+               if isinstance(v, (list, tuple)) and len(v) == 2}
+    try:
+        os.makedirs(os.path.dirname(GEO_CACHE), exist_ok=True)
+        with open(GEO_CACHE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except (OSError, TypeError, ValueError) as exc:
+        # 落盘失败不该带走 /api/events: 缓存只是加速手段, 丢了只是下次重查
+        print("[WARN] 地理缓存落盘失败: %s" % exc)
 
 
 def _builtin_centroid(country_en):
@@ -299,7 +315,13 @@ def _gzip_json_response(resp):
 # 故把底图**固化进仓库**(webapp/static/geo/*.geojson), 由 scripts/build_map_geo.py
 # 按固定来源可复现生成 —— 生产不依赖任何外部地图服务。
 GEO_FILES = {"world": "world.geojson", "china": "china.geojson"}
-_geo_cache = {}
+# 底图 geojson 的进程内缓存。**必须与地理编码缓存分开命名**(2026-12-06 审计
+# H4 修复): 原来这里也叫 `_geo_cache`, 覆盖了上面地理编码缓存的 `None` 哨兵 ——
+# 于是 ①`_load_geo_cache()` 的"是 None 就读盘"分支永不成立 → 磁盘 geocache.json
+# 彻底失效; ②底图接口把 geojson **bytes** 塞进地理编码那个 dict → 下一个国家
+# 走在线命中时 `_save_geo_cache()` 的 json.dump 撞 bytes → TypeError →
+# **整个 /api/events 500**(台账+地图全空, 与 2026-11-21「地图无法显示」同形)。
+_geojson_cache = {}
 
 
 @app.get("/api/geo/<name>")
@@ -307,14 +329,14 @@ def api_geo(name):
     fn = GEO_FILES.get(name)
     if not fn:
         return jsonify({"ok": False, "error": "unknown dataset"}), 404
-    data = _geo_cache.get(name)
+    data = _geojson_cache.get(name)
     if data is None:
         try:
             with open(os.path.join(HERE, "static", "geo", fn), "rb") as f:
                 data = f.read()
         except OSError:
             return jsonify({"ok": False, "error": "dataset missing"}), 404
-        _geo_cache[name] = data          # 进程内缓存: 文件不变, 每次请求不再读盘
+        _geojson_cache[name] = data      # 进程内缓存: 文件不变, 每次请求不再读盘
     # 走既有的 gzip/ETag 通道: 底图约 480KB, 未压缩在劣化链路上传不完
     # (与 2026-11-21 台账接口那次事故同构)。_conditional_json 负责 304 空响应。
     return _conditional_json(Response(data, mimetype="application/json"))

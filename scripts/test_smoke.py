@@ -393,6 +393,66 @@ class SourceDomainTests(unittest.TestCase):
             self.assertTrue(self.n._is_third_party(host), host)
 
 
+class SourceHostParsingTests(unittest.TestCase):
+    """H3 回归(2026-12-06 审计): 主机名解析必须用 urlsplit 真解析。
+
+    原来 `_source_host` 手搓 `split("//")[1].split("/")[0].split("@")[-1]` ——
+    把 query/fragment 里的 `@` 当成了 userinfo 分隔符, 于是
+    `https://eurlexa.com?ref=@wto.org` 被解析成 `wto.org`:
+    **官方域白名单与第三方黑名单双双被绕过**(eurlexa.com 是 THIRD_PARTY_HINTS
+    里明确列名的 EUR-Lex 商业镜像, 却能以 tier=1 + verified 入库)。
+    同一函数下一行的 scheme/netloc 校验用的却是 urlsplit —— 同一串 URL 两个解析器
+    给出不同 host, 所有基于 host 的闸门用的都是错的那个。
+    """
+
+    def setUp(self):
+        import normalize
+        self.n = normalize
+
+    def test_host_parsing_matches_urlsplit(self):
+        cases = {
+            "https://eurlexa.com/reg/2026/1": "eurlexa.com",
+            "https://eurlexa.com?ref=@wto.org": "eurlexa.com",      # query 里的 @ 不是 userinfo
+            "https://eurlexa.com#@wto.org": "eurlexa.com",          # fragment 同理
+            "https://qpests.insect-genome.com?a=@wto.org": "qpests.insect-genome.com",
+            "https://eurlexa.com@wto.org/x": "wto.org",             # 真 userinfo: 取 @ 之后那段
+            "https://www.aphis.usda.gov/notice/1": "www.aphis.usda.gov",
+        }
+        for url, host in cases.items():
+            self.assertEqual(self.n._source_host(url), host, url)
+
+    def test_query_at_cannot_impersonate_official_domain(self):
+        """第三方镜像把官方域藏进 query/fragment → 必须仍判第三方 → 整条拒收。"""
+        for url in ("https://eurlexa.com?ref=@wto.org",
+                    "https://eurlexa.com#@wto.org"):
+            e = _source_event(
+                source={"tier": 1, "name": "n", "url": url, "quote": "q"},
+                verification_status="verified")
+            errs = self.n.validate(dict(e))
+            self.assertTrue(any("第三方" in m for m in errs),
+                            "query/fragment 里的 @ 绕过了第三方黑名单: %s -> %s" % (url, errs))
+            self.assertEqual(e["source"]["tier"], 3, "第三方来源必须降 tier 3")
+
+    def test_userinfo_form_resolves_to_real_host(self):
+        """真 userinfo 形态: host 是 @ 之后那段(不是之前那段)。"""
+        e = _source_event(
+            source={"tier": 1, "name": "n",
+                    "url": "https://eurlexa.com@wto.org/x", "quote": "q"},
+            verification_status="unverified")
+        errs = self.n.validate(dict(e))
+        self.assertEqual(errs, [], "userinfo 形态应按真 host(wto.org)判定: %s" % errs)
+
+    def test_unparseable_url_fails_closed(self):
+        """解析不出主机名 → 空串 → 拒收(不得因换解析器而放行)。"""
+        for url in ("https://", "wto.org/x", ""):
+            self.assertEqual(self.n._source_host(url), "", url)
+        e = _source_event(
+            source={"tier": 1, "name": "n", "url": "https://", "quote": "q"},
+            verification_status="verified")
+        errs = self.n.validate(dict(e))
+        self.assertTrue(errs, "解析不出主机名的 URL 竟被放行")
+
+
 class AggregateUrlTests(unittest.TestCase):
     """目录/历史归档/全站通知汇总页不可作为单条政策来源(2026-10-19 引入)。
 
@@ -5620,6 +5680,125 @@ class ExtractionChannelTests(unittest.TestCase):
         self.assertIn("ledger_skip", text)
 
 
+class ExtractionUrlKeyTests(unittest.TestCase):
+    """H2 回归(2026-12-06 审计): 抽取端 URL 键位必须与入库端口径一致。
+
+    prompt 里同时有两种 URL 写法:【存档元信息】块是 `url=%s`, 输出模板是
+    `source_url=<存档URL>`。模型照抄元信息块(或写成 `URL: https://…`, parse_kv_output
+    的 k.lower() 会把它变成 `url`)时, URL 落在**顶层**。
+
+    旧行为: 抽取端 `src.get("url") or rec.get("url")` → 判**成功**; 入库端只认
+    source.url → 整条拒收; done_urls 又认顶层 url → 该 URL 被标记"已处理" →
+    主抽取与补抽**都不会再抽它** → 该政策当天消失、日志里没有失败行,
+    日报呈现为"今日无新增"(端到端复现)。
+
+    修法: 顶层 url **归位**到 source.url(并走同一套反幻觉校验),
+    done_urls 只认 source.url 一处权威。
+    """
+
+    ARCHIVE_URL = "https://www.aphis.usda.gov/notice/avian"
+
+    def _er(self):
+        import extract_records
+        return extract_records
+
+    def _kv(self, url_line):
+        return ("record_type=policy\n"
+                "title_cn=关于修订输华动物产品检疫证书要求的公告\n"
+                "%s\n"
+                "source_tier=1\nsource_quote=修订检疫证书要求\n"
+                "country_cn=美国\ncountry_en=USA\n"
+                "event_date=2026-11-20\n"
+                "policy_key=美国修订输华检疫证书要求\n" % url_line)
+
+    def test_bare_top_level_url_is_moved_into_source(self):
+        """三种写法(模板 source_url / 照抄元信息 url / 自然语言 URL:)都必须归位。"""
+        er = self._er()
+        for line in ("source_url=%s" % self.ARCHIVE_URL,
+                     "url=%s" % self.ARCHIVE_URL,
+                     "URL: %s" % self.ARCHIVE_URL):
+            rec = er.parse_kv_output(self._kv(line))
+            err = er.validate(rec, self.ARCHIVE_URL)
+            self.assertIsNone(err, "%s 未通过抽取端校验: %s" % (line, err))
+            self.assertEqual(rec["source"]["url"], self.ARCHIVE_URL,
+                             "%s 未归位到 source.url" % line)
+            self.assertNotIn("url", rec, "%s 顶层 url 未清掉(done_urls 会多标记一条)" % line)
+
+    def test_moved_url_still_checked_against_archive(self):
+        """归位后的 url 仍走反幻觉校验: 与存档不符照样拒收(不得借归位绕过)。"""
+        er = self._er()
+        rec = er.parse_kv_output(self._kv("url=https://evil.example.com/notice"))
+        err = er.validate(rec, self.ARCHIVE_URL)
+        self.assertIsNotNone(err, "顶层 url 指向别处却通过了校验: %s" % rec)
+        self.assertIn("url 与存档不符", err)
+
+    def test_source_url_wins_when_both_present(self):
+        """两处并存时以 source.url 为准, 顶层 url 清掉(否则多标记一条已处理)。"""
+        er = self._er()
+        rec = er.parse_kv_output(self._kv("url=https://other.example.com/x"))
+        rec["source"]["url"] = self.ARCHIVE_URL
+        err = er.validate(rec, self.ARCHIVE_URL)
+        self.assertIsNone(err, err)
+        self.assertEqual(rec["source"]["url"], self.ARCHIVE_URL)
+        self.assertNotIn("url", rec)
+
+    def test_done_urls_only_reads_source_url(self):
+        """done_urls 只认 source.url(入库端也只认它 → 两端口径必须一致)。"""
+        er = self._er()
+        raw_dir = os.path.join(TMP, "raw", "2026-11-20")
+        os.makedirs(raw_dir, exist_ok=True)
+        path = os.path.join(raw_dir, "extracted-policy.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"url": "https://bare.example.com/1",
+                                "title_cn": "裸顶层 url"}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"source": {"url": self.ARCHIVE_URL},
+                                "title_cn": "规范形态"}, ensure_ascii=False) + "\n")
+        done = er.done_urls("2026-11-20")
+        self.assertIn(self.ARCHIVE_URL, done, "source.url 形态必须算已处理")
+        self.assertNotIn("https://bare.example.com/1", done,
+                         "顶层 url 不再算已处理(它永远无法入库, 标了就是永不重抽)")
+
+    def test_extract_lands_ingestible_record(self):
+        """端到端: 裸 url 形态 → 落盘记录能被入库端接收 → 且被标记已处理。"""
+        er = self._er()
+        import normalize
+        # 独立日期: 同类的 done_urls 用例写过 2026-11-20 的 raw 目录
+        date = "2026-11-21"
+        raw_dir = os.path.join(TMP, "raw", date)
+        os.makedirs(raw_dir, exist_ok=True)
+        with open(os.path.join(raw_dir, "01.meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"url": self.ARCHIVE_URL, "title": "某检疫公告",
+                       "publish_date": date}, f)
+        with open(os.path.join(raw_dir, "01.txt"), "w", encoding="utf-8") as f:
+            f.write("关于修订输华动物产品检疫证书要求的公告 " * 20)
+
+        calls = []
+
+        def fake_call(prompt, *a, **kw):
+            calls.append(prompt)
+            # call_model 的对外契约是 (rc, 输出文本) 两元组
+            return 0, self._kv("url=%s" % self.ARCHIVE_URL)
+
+        out_path = os.path.join(raw_dir, "extracted-policy.jsonl")
+        if os.path.isfile(out_path):
+            os.remove(out_path)
+        with mock.patch.object(er, "call_model", side_effect=fake_call):
+            n_ok, n_fail = er.extract(date)
+        self.assertEqual(n_ok, 1, "裸 url 形态应判成功(旧行为下入库端必拒收)")
+        self.assertEqual(n_fail, 0)
+
+        with open(out_path, encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f if l.strip()]
+        self.assertEqual(len(rows), 1)
+        rec = rows[0]
+        self.assertEqual(rec["source"]["url"], self.ARCHIVE_URL)
+        self.assertNotIn("url", rec)
+        errs = normalize.validate(dict(rec))
+        self.assertEqual(errs, [], "落盘记录必须能被入库端接收: %s" % errs)
+        self.assertIn(self.ARCHIVE_URL, er.done_urls(date),
+                      "已落盘的记录必须被标记已处理(不重复烧 LLM)")
+
+
 class MergeDupIgnoreActionTests(unittest.TestCase):
     """M49 存量修复: --ignore-action 分组(仅限 WTO 文档 URL)。"""
 
@@ -6344,6 +6523,99 @@ class GeoCenterTests(unittest.TestCase):
         # GEO_ENABLED 是模块导入时固化的常量, 运行时直接 patch 属性(改环境变量无效)
         with mock.patch.object(self.radar, "GEO_ENABLED", False):
             self.assertIsNone(self.radar.country_centroid("Uruguay"))
+
+
+class GeoCacheSeparationTests(unittest.TestCase):
+    """H4 回归(2026-12-06 审计): 底图缓存与地理编码缓存必须分开命名。
+
+    原来底图 geojson 的进程内缓存也叫 `_geo_cache`, 覆盖了地理编码缓存的
+    `None` 哨兵 ——
+    ①`_load_geo_cache()` 的"是 None 就读盘"分支永不成立 → 磁盘 geocache.json
+      彻底失效(每次都重查, 白烧 Nominatim 配额);
+    ②底图接口把 geojson **bytes** 塞进地理编码那个 dict → 下一个国家走在线命中时
+      `_save_geo_cache()` 的 json.dump 撞 bytes → TypeError → **整个 /api/events 500**
+      (台账 + 地图全空, 与 2026-11-21「地图无法显示」同形)。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, REPO)
+        import webapp.app as radar_mod
+        cls.radar = radar_mod
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="geo-sep-")
+        self.radar.GEO_CACHE = os.path.join(self.tmp, "geocache.json")
+        self.radar._geo_cache = None
+        self.radar._geojson_cache = {}
+        self.radar._geo_neg.clear()
+        self.radar._geo_down_until = 0.0
+        self.radar._geo_last_call = 0.0
+        os.environ.pop("RADAR_GEO", None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_geo_request_does_not_pollute_geocode_cache(self):
+        """底图接口只许写自己的缓存, 地理编码缓存的 None 哨兵必须保持不变。"""
+        with self.radar.app.test_client() as tc:
+            r = tc.get("/api/geo/china")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("china", self.radar._geojson_cache)
+        self.assertIsInstance(self.radar._geojson_cache["china"], bytes)
+        self.assertIsNone(self.radar._geo_cache,
+                          "底图请求污染了地理编码缓存的 None 哨兵(旧行为)")
+
+    def test_load_geo_cache_drops_non_coordinate_entries(self):
+        """磁盘缓存只留坐标形态条目(None / 字符串 / 三元组都要丢)。"""
+        with open(self.radar.GEO_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"Good Land": [3.0, 4.0], "Poison Land": None,
+                       "Str Land": "abc", "Long Land": [1.0, 2.0, 3.0]}, f)
+        cache = self.radar._load_geo_cache()
+        self.assertEqual(cache.get("Good Land"), [3.0, 4.0])
+        for bad in ("Poison Land", "Str Land", "Long Land"):
+            self.assertNotIn(bad, cache, "非坐标条目必须丢弃: %s" % bad)
+
+    def test_save_geo_cache_ignores_non_coordinate_entries(self):
+        """落盘只写坐标形态条目(混入 bytes 时不得 TypeError)。"""
+        self.radar._geo_cache = {"Good Land": (1.0, 2.0), "Bad Land": b"\x00\x01binary"}
+        self.radar._save_geo_cache()      # 旧行为在这里 TypeError 崩掉
+        with open(self.radar.GEO_CACHE, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved, {"Good Land": [1.0, 2.0]})
+
+    def test_events_endpoint_survives_geo_request(self):
+        """端到端: 先请求底图(前端 initMap 就会做), 再请求 /api/events → 不得 500。"""
+        import normalize
+        db_path = os.path.join(self.tmp, "e2e.db")
+        rec = {
+            "record_type": "policy", "category": "policy",
+            "event_id": "aaaabbbbcccc", "event_date": "2026-11-20",
+            "country_cn": "测试国", "country_en": "Zzz Testland",
+            "title_cn": "测试政策", "action_type": "收紧", "policy_domain": "animal",
+            "verification_status": "unverified",
+            "source": {"url": "https://example.gov/zzz", "quote": "q", "tier": 3},
+        }
+        con = normalize.open_db(db_path)
+        con.execute(
+            "INSERT OR REPLACE INTO events (event_id,payload,country_en,category,event_date,"
+            "verification_status,impact_level,impact_focus,updated_at,record_type,source_url) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (rec["event_id"], json.dumps(rec, ensure_ascii=False), rec["country_en"], "policy",
+             rec["event_date"], rec["verification_status"], None, None,
+             normalize.now(), "policy", rec["source"]["url"]))
+        con.commit()
+        con.close()
+        with mock.patch.object(normalize, "DB_PATH", db_path), \
+             mock.patch.object(self.radar, "_nominatim_query",
+                               return_value=((10.0, 20.0), False)):
+            with self.radar.app.test_client() as tc:
+                r_geo = tc.get("/api/geo/china")
+                self.assertEqual(r_geo.status_code, 200)
+                r = tc.get("/api/events")
+        self.assertEqual(r.status_code, 200,
+                         "底图请求后 /api/events 不得 500(旧行为: 落盘 bytes 崩 TypeError)")
 
 
 class FetchEurlexSoapTests(unittest.TestCase):

@@ -382,6 +382,14 @@ def done_urls(date_str):
 
     拒收的也要算"已处理": 否则同一篇会议/表彰新闻明天会被重新抽取一次,
     白烧一次 LLM 调用, 还会反复占用当日存档配额。
+
+    **只认 source.url**(2026-12-06 审计 H2 修复): 入库端也只认 source.url
+    (可溯源是硬要求)。原来这里额外接受顶层 `url`, 于是"抽取端判成功、但入库端
+    必拒收"的记录(顶层 url 形态)也被标记成已处理 —— 那条记录**永远无法入库**,
+    却既不会被重抽、也不会留下失败行(政策静默消失)。现在两端口径一致:
+    source.url 才是唯一权威。
+    rejected-policy.jsonl 的顶层 `url` 是**它自己的正确格式**(拒收台账按 URL
+    索引, 见 _write_rejected), 那一条保持不变。
     """
     urls = set()
     raw_dir = os.path.join(DATA_DIR, "raw", date_str)
@@ -396,10 +404,14 @@ def done_urls(date_str):
                 except ValueError:
                     continue
                 if name == "extracted-policy.jsonl":
-                    urls.add((row.get("source") or {}).get("url") or row.get("url"))
+                    u = (row.get("source") or {}).get("url")
+                    if u:
+                        urls.add(u)
                 else:
-                    urls.add(row.get("url"))
-    return {u for u in urls if u}
+                    u = row.get("url")
+                    if u:
+                        urls.add(u)
+    return urls
 
 
 def build_prompt(meta, url, body, today):
@@ -812,7 +824,26 @@ def validate(rec, url):
     title = rec.get("title_cn") or rec.get("title_en")
     if not title:
         return "缺标题"
-    if not (src.get("url") or rec.get("url")):
+    # ---- URL 键位归一(2026-12-06 审计 H2 修复) ----
+    # prompt 里同时出现两种写法:【存档元信息】是 `url=%s`, 输出模板是
+    # `source_url=<存档URL>`。模型照抄元信息块(或写成大写 `URL: https://…`,
+    # parse_kv_output 的 k.lower() 会把它变成 `url`)时, URL 会落在**顶层**。
+    #
+    # 原来这里用 `src.get("url") or rec.get("url")` 放行 → 抽取端**判成功**;
+    # 而入库端只认 source.url → 整条拒收; done_urls 又认顶层 url → 该 URL 被
+    # 标记"已处理" → 主抽取与补抽**都不会再抽它** → 该政策当天消失、日志里
+    # 没有失败行、日报呈现为"今日无新增"(2026-12-06 审计 H2, 端到端复现)。
+    #
+    # 修法: 顶层 url **归位**到 source.url(顶层是模型自由书写的, 必须与
+    # source_url 走完全相同的反幻觉校验 —— 与存档不符照样拒收重试)。
+    # 只认 source.url 一处权威, 顶层 url 一律清掉: 两处并存时 done_urls 会把
+    # 两条都标记已处理, 另一个 URL 就再也抽不到了。
+    if rec.get("url"):
+        if not src.get("url"):
+            src["url"] = rec["url"]
+        rec.pop("url", None)
+        rec["source"] = src
+    if not src.get("url"):
         return "缺 url"
     if src.get("url") and url and src["url"].rstrip("/") != url.rstrip("/"):
         if _url_rescuable(src["url"], url):

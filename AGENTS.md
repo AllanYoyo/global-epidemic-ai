@@ -118,8 +118,10 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
   （11-11 起逐日假新增 48/146；尼加拉瓜「一品一决议」型通报是重灾区，全库 top1）。
   修法三件套：①主抽取段调 LLM 前按**文档键**分流（`partition_by_ledger`，内容已在
   台账的重存档不再重抽；读不到台账全放行 fail-open）；②抽取段写
-  `extract-skip.json`，`run_scan.sh` 终检的「有存档但入库 0 条」闸读到
-  `ledger_skip >= RAW_N` 判合法安静日（文件缺失按 0 走保守方向）；③存量清理走
+  `extract-skip.json`（当日每份存档的**去向账**，2026-12-19 起与「近期已拒」「本轮
+  拒收」「已抽取且入库段跑完」一起算定论，见下文 E3），`run_scan.sh` 终检的「有存档
+  但入库 0 条」闸按「全部存档都有定论」判合法安静日（文件缺失按 0 走保守方向）；
+  ③存量清理走
   `merge_duplicates.py --ignore-action`（分组键**仅对 WTO 文档 URL** 忽略动作要素，
   主体冲突闸门照旧；非 WTO URL 保持四要素键）。
   **文档键三段式（M50）**：`26_xxxxx` 附件编号 / `DDFDocuments/` 路径段 /
@@ -165,8 +167,60 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
   （bytes 无 `.encode`），生产 EUR-Lex **连续 7 天空转**才被发现 —— `text=True`
   下 stdin 必须传 **str**。两层教训：①改 subprocess 传参形态必须配**真 subprocess**
   的回归（selftest 只测了解析器，测不到管道）；②fetch_eping / fetch_eurlex 这类
-  fail-open「骨干增强」源的**连续失败无任何告警**，等于静默断流 —— 失败可见性
-  缺口已记入 known-issues 未修复区（M54）。
+  fail-open「骨干增强」源的**连续失败无任何告警**，等于静默断流 —— 已于 2026-12-19
+  闭环（骨干源台账 `scripts/backbone_health.py`，见下节）。
+
+## 2026-12-19 扩容与可见性后的合同变化（Agent 必读）
+
+起因是用户反馈「近期生产端产出内容较少」。只读诊断的结论分两层：账面下降是设计结果
+与季节性，产出偏窄是结构性的（47 源里约 12 个每天探活即死、11 个入口是静态首页；
+国别源候选只有 14% 入库）。当轮闭环八项（E1-E5 / A1-A3，实证与修法详见
+`docs/known-issues.md` 的「2026-12-19」小节）。**下面几条是行为变化，写命令/做判断
+必须按新的来**：
+
+- **跨天已拒记忆（E1）**：主抽取与补抽都会跳过「近 `EXTRACT_REJECT_MEMORY_DAYS`
+  （默认 7）天里已有 **≥ `EXTRACT_REJECT_MEMORY_HITS`（默认 2）个不同日子**判非政策」
+  的文档（按文档键，与台账过滤同一套键），逐条写 `| 抽取 | 近期已拒 |`。**阈值不要
+  调成 1**：同一正文两次模型输出可能不同 —— 哈萨克斯坦解除美国两州禽类及禽产品进口
+  限制（G/SPS/N/KAZ/160/Add.1）第一天被 scope_guard 误拒成食安、第二天重判救回，
+  是真政策；拒过一次就跳过会把它永久压掉。人工复核发现某文档被**误拒两次**：从对应
+  日期的 `rejected-policy.jsonl` 删掉该 URL 的行（或直接人工入库），下一个重存档日会
+  重判 —— ePing 窗口只有 7 天，等记忆自然过期时通报多半已出窗。
+- **额度中断认 402（E2）**：`HTTP 402` / `insufficient_balance` / 余额不足与 429 同样
+  按「账号额度用尽」处理（本份记失败、其余留待下轮、不烧重试），日志区分
+  「账户余额不足(402)」与「Token Plan 耗尽(429)」。
+- **文档键保留查询串身份（E4）**：`_doc_key` 对非 WTO 链接不再整段去查询串，只去装饰
+  参数（`utm_*` / `lang` / `ref` / `cachebuster`…），其余参数留在键里并按键名排序 ——
+  `?id=1` 与 `?id=2`、BICON 的 `?elementPk=A/B` 现在是不同的文档（旧版同键 → 台账里
+  进过一条，其余永不再抽）。
+- **终检的安静日口径（E3）**：`extract-skip.json` 是当日**去向账**
+  （`ledger_skip` / `recent_reject` / `rejected` / `extracted` / `pending`），每份存档都有
+  定论才判「今日无新增」合法；其中 `extracted` 只在**入库段本轮跑完**（`NORM_OK`）时
+  才算定论。入库段 rc=2（有拒收但流程完成）在出报推送后归零，不再被终检判失败。
+  看到 cron 日志里的「[失败]」先核对是不是旧的假失败形态。
+- **骨干源台账（E5，M54 闭环）**：`scripts/backbone_health.py` 每轮登记 ePing / EUR-Lex
+  成败，终检打印近 14 天逐日状态，**任一骨干连续失败 ≥2 轮即计入 `MISSING`**（报告
+  照常出并推送，但这一轮标红）；另列连续 ≥14 天死亡的国别源（只提示）。配套纪律：
+  ①**骨干源脚本的失败必须体现在退出码上** —— `fetch_eurlex.py` 原来把查询失败与「确实
+  0 条」都返回 0，只做台账的话对 M53 那种每轮必挂是瞎的；现在退出码 0=成功 / 1=失败 /
+  **3=凭据未配置**（run_scan 记「未跑」，不记成功）。改这类脚本时不许再 `return 0`
+  了事。②`dead_sources.py` 的「连死」从最近一天往回数。
+- **ePing SPS 面免关键词预筛（A1）**：SPS 通报整面不再过 `_is_action`（全成员 30 天
+  实测：201 条里 102 条被丢，至少 9 条是真检疫政策，标题是法规名/文号）。**不要再给
+  SPS 面加「准入门」式的关键词预筛**；食品类由下游 scope_guard 与 LLM 挡。TBT 面不变。
+- **取数验日期的队列轮转（A2）**：没见过的文章链接优先、每源每轮 ≤ `--verify-per-source`
+  （默认 12），已见过的按最久没查的优先每轮 ≤ `--recheck-seen`（默认 3），整段
+  `POLICY_VERIFY_TIME_BUDGET`（默认 45 秒）。旧实现只验前 2 条，高产站后面的几十到几百
+  条永远轮不到。**给已见链接加请求量前先想对高产主机的礼貌性**：全量复查等于每轮对
+  同一主机发上百个请求，有限流/封锁风险。
+- **逐源配额（A3）**：sources.yaml 源块里的 `max_per_source`（1~20）覆盖全局单源配额
+  （默认 2）；目前只给 `uy-mgap` / `br-mapa` / `ar-senasa` / `uk-defra` 放到 5。行尾注释
+  只对这个键生效（url 里的 `#` 是合法字符），**其余键的注释必须独占一行**。非法值
+  告警并回退默认。
+- **标题预筛（A3）**：`scripts/title_screen.py` 在存档**之前**挡「一眼非政策」（会议/表彰/
+  统计/执法个案…），不占配额、逐条写 `| 标题预筛 |`。方向是「宁可放过」：命中非政策
+  信号且**不命中**政策信号才挡。词表在生产数据上回测过（入库 65 条零误杀）；给新语种
+  补词前先拿该源被拒的标题回测，拿不准的不加。关闭：`POLICY_TITLE_SCREEN=0`。
 
 ## 取数内核(2026-10-29 起: urlwatch 移植版)
 
@@ -255,18 +309,21 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
 
 ## 常用命令
 
-无测试套件、无 linter 配置。依赖仅 openpyxl / python-docx / flask，全部**优雅降级**（缺 openpyxl 报告降级 CSV，缺 python-docx 跳过 Word，不要为此加硬依赖）。
+测试是 stdlib unittest（无 pytest、无 linter 配置）：`scripts/test_fetchlib.py` 取数内核离线测试 + `scripts/test_smoke.py` 全链路冒烟测试，**改了代码提交前必跑 `python scripts/run_tests.py`**（两个测试文件 + `run_scan.sh` 的 bash 语法检查，任一失败退出非 0）。两个测试文件在 import 期就把数据目录指到临时目录、并桩掉全部外网访问，不碰 `data/` 与 `database/`；新增用例必须守住这条（外部命令走 `mock.patch`，别让测试真去联网）。依赖仅 openpyxl / python-docx / flask，全部**优雅降级**（缺 openpyxl 报告降级 CSV，缺 python-docx 跳过 Word，不要为此加硬依赖）。
 
 ```bash
 pip install -r requirements.txt
 python scripts/collect.py --url <url> --title <标题>  # 原文存档到 data/raw/（可溯源链第一环）
 python scripts/policy_fetch.py --date YYYY-MM-DD          # urlwatch 内核取数(条件请求+关注面判定)
 python scripts/dead_sources.py --days 10                 # 死源分诊表(逐源 × 逐日: 死因/连续死天数/假活)
+python scripts/backbone_health.py --check               # 骨干源台账(ePing/EUR-Lex 近 14 天逐日成败与连续失败; 连续 ≥2 轮退出码 1)
 python scripts/entry_audit.py --current                  # 源入口验收闸门(判级 A/B/C/X; 改 sources.yaml 的 url/alt_urls 前必跑, 只有 A 级准入)
 python scripts/fetch_eping.py --date YYYY-MM-DD --archive  # ePing 通报骨干(WTO 官方 API, EPING_API_KEY 必配于 ~/.hermes/.env; --selftest 离线自检)
 python scripts/policy_fetch.py --selftest                 # 内核离线自检(不联网, 闭环跑通条件请求→四态)
 python scripts/policy_fetch.py --no-conditional --date X   # 忽略条件请求强制重取(防错误 304 漏检)
-python scripts/test_fetchlib.py                           # 内核离线测试(42 例, stdlib unittest)
+python scripts/run_tests.py                                # 一键回归(两个测试文件 + run_scan.sh 语法检查; 改代码后必跑)
+python scripts/test_fetchlib.py                             # 取数内核离线测试(stdlib unittest, 不联网)
+python scripts/test_smoke.py                                # 全链路冒烟测试(stdlib unittest, 不联网)
 POLICY_FETCH_ENGINE=legacy scripts/run_scan.sh policy    # 临时回退旧取数器(取基线/排障)
 python scripts/normalize.py --input <json> --db     # 入库（支持 - 读 stdin）；退出码 0=全成功 / 2=有拒收但流程完成(调度继续出报, B6) / 1=真失败
 python scripts/merge_duplicates.py --db <库路径> --dry-run   # 存量同政策重复预览(默认不写库)

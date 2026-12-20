@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +56,7 @@ import scan_targets
 import probe_channels
 import fetch_pages                       # 复用链接启发式与多语种日期解析(单一来源)
 import collect as collect_mod            # 存档计数口径与 collect.py 同源
+import title_screen                      # 标题级确定性预筛(存档前挡"一眼非政策")
 from fetchlib import runner, filters
 from fetchlib.cache import SQLiteCacheStorage
 from fetchlib.jobbase import NotModifiedError
@@ -65,8 +67,18 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FETCH_TIMEOUT = 15          # 单页 curl 超时(秒), 与 fetch_pages 同口径
 MAX_BODY_BYTES = 400000     # 单页正文上限, 与 fetch_pages 同口径
 MAX_WORKERS = runner.MAX_WORKERS
-DEFAULT_MAX_PER_SOURCE = 2  # 单源最多存档数(真正的防洪水位)
+DEFAULT_MAX_PER_SOURCE = 2  # 单源最多存档数(真正的防洪水位); 逐源可用 max_per_source 覆盖
 DEFAULT_MAX_TOTAL = 0       # 当日总上限, 0 = 不限(与 fetch_pages 同口径)
+# 文章页验日期的队列预算(2026-12-19 队列轮转): 每源每轮最多验多少个**没见过**的
+# 无日期文章链接。零 LLM(只发 GET), 与单源存档配额是两回事 —— 验得多不等于存得多。
+DEFAULT_VERIFY_PER_SOURCE = int(os.environ.get("POLICY_VERIFY_PER_SOURCE", "12") or 12)
+# 每源每轮最多**复查**多少个**已见过**的无日期文章链接(最久没查的优先): 已见链接
+# 绝大多数是出窗旧文(304 即回), 复查只为发现「同一 URL 换了内容」的滚动页。
+# 不设上限的话, 一个 334 条待验的高产站每轮要对同一主机发上百个请求 —— 旧内核
+# 只验前 2 条, 突然放大百倍有触发对方限流/封锁的风险(把活源打成死源)。
+DEFAULT_RECHECK_SEEN = int(os.environ.get("POLICY_RECHECK_SEEN", "3") or 0)
+# 每源"验日期"整段的时间闸(秒): 慢站/半死站不许拖垮 10 分钟预算。
+VERIFY_TIME_BUDGET = float(os.environ.get("POLICY_VERIFY_TIME_BUDGET", "45") or 45)
 
 # 关注面过滤链: 抽正文 → 去首尾空白 → 取指纹。
 # 政府站点的导航/页脚/日期戳每轮都在变, 不压掉就会把 47 个源全判成 changed,
@@ -218,7 +230,12 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
     cache = ctx['cache']
     # 该源自己的关注面链(可按源收紧); 没配就用全局默认链
     attention = (ctx['source_options'].get(sid, {}).get('attention_filter')
-                  or ctx['attention_filter'])
+                 or ctx['attention_filter'])
+    # 该源自己的存档配额(sources.yaml 的 max_per_source); 没配用全局默认。
+    # 2026-12-19: 全局 2 条是 Agent 时代防 LLM 洪水的口径, 现在取数零 LLM、
+    # 抽取一份只一次调用, 高产源被它天天截断(uk-defra 15 天 12 天、uy-mgap 10 天、
+    # ar-senasa 7 天)。逐源放开, 默认不动 —— 零产出源不会被顺带放大。
+    cap = ctx['source_options'].get(sid, {}).get('max_per_source') or ctx['max_per_source']
 
     pendings = []
     archived_urls = set()      # 本源本轮**真正存档成功**的 URL(快照可提交)
@@ -274,14 +291,49 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
     links = fetch_pages.extract_links(html, entry_url)
     confirmed, to_verify = fetch_pages.pick_candidates(links, entry_url, today)
 
-    # ---- 无日期线索的文章型链接: 抓文章页验日期(与旧取数器同口径, 至多验 2 个) ----
+    # ---- 无日期线索的文章型链接: 抓文章页验日期 ----
+    # 队列轮转(2026-12-19 修): 原来只验 to_verify 的**前 cap 个**(cap=单源配额,
+    # 默认 2), 而 to_verify 是稳定的文档序 —— 每天验的都是同样 2 个链接。验出来
+    # 是旧文(过期快照提交)后, 第二天还是它们排在最前面, 后面的 60~334 条**永远
+    # 轮不到**。生产实测(12-19 入口验级): 47 源里 12 个 B 级源就这么结构性卡死 ——
+    # 巴西 MAPA 前 40 篇待验里 21 篇在窗内(含木质包装合规计划的公众咨询), 生产
+    # 口径 0 条。现在改成:
+    #   · **没见过**(fetch.db 里没有内容快照)的链接优先, 每源每轮最多验
+    #     verify_per_source 个(默认 12), 文档序 —— 积压的没见过的链接逐轮消化;
+    #   · **已见过**的链接按「最久没复查的优先」(LRU)每轮至多复查 recheck_seen 个
+    #     (默认 3): 只发条件请求, 未改即 304, 改了才重判日期(滚动页仍能被重新发现)。
+    #     不全量复查: 已见的绝大多数是出窗旧文, 全量复查等于对同一主机每轮发上百
+    #     个请求(旧内核只验前 2 条), 会把高产站打成被限流的死源;
+    #   · 整段有 VERIFY_TIME_BUDGET 秒时间闸: 慢站/半死站不许拖垮 10 分钟预算,
+    #     余下留待下轮。
+    # 快照语义不变(H1): 出窗/读不出日期的提交, 窗内没抢到配额的不提交。
     fetched = {}
-    for href, anchor in to_verify[:ctx['max_per_source']]:
+    state_of = {}
+    for href, _a in to_verify:
+        try:
+            state_of[href] = cache.load_state(href) or {}
+        except Exception:                       # 状态库读不出: 按「没见过」处理(宁多验不漏)
+            state_of[href] = {}
+    unseen_set = set(h for h, st in state_of.items() if not st.get('content_sha1'))
+    unseen = [x for x in to_verify if x[0] in unseen_set][:ctx['verify_per_source']]
+    seen = [x for x in to_verify if x[0] not in unseen_set]
+    seen.sort(key=lambda x: state_of[x[0]].get('last_fetched') or 0)   # 稳定排序: 最久没查的在前
+    queue = unseen + seen[:ctx['recheck_seen']]
+    n_verified = 0
+    deadline = time.monotonic() + VERIFY_TIME_BUDGET
+    for href, anchor in queue:
+        is_new = href in unseen_set
+        if time.monotonic() > deadline:
+            res.log.append("| %s | 验证超时 | 文章页验日期超过 %.0fs, 余下留待下轮 |"
+                           % (sid, VERIFY_TIME_BUDGET))
+            break
         art = _keep(runner.judge_url(cache, href, fetch_fn, attention_filter=attention,
                                      job=make_job(transport, href), source_id=sid,
                                      defer_save=True))
         if art.status not in (runner.STATUS_NEW, runner.STATUS_CHANGED):
             continue
+        if is_new:
+            n_verified += 1
         d = fetch_pages.page_publish_date(art.body or '')
         if d and fetch_pages.in_window(d, today):
             fetched[href] = (art, anchor, d)
@@ -305,8 +357,21 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
     archive_failed = False
     truncated = False
     trunc_reason = ""
+    n_junk = 0
     for href, anchor, d in pool:
-        if took >= ctx['max_per_source']:
+        # ---- 标题级确定性预筛(2026-12-19) ----
+        # "一眼非政策"(会议/表彰/统计/执法个案…)不占存档配额、不进 LLM, 逐条留痕。
+        # 词表在生产数据上回测: 入库的 65 条零误杀(见 title_screen 模块头);
+        # 命中政策信号的一律放行 —— 这道闸的方向是"宁可放过"。
+        junk, _sig, _veto = title_screen.title_is_junk(anchor)
+        if junk:
+            n_junk += 1
+            if href in fetched:
+                # 文章页已经抓过: 标题结论不变, 快照可提交(下轮不再重取)
+                expired_urls.add(href)
+            res.log.append("| %s | 标题预筛 | %s |" % (sid, _clean(anchor)[:70]))
+            continue
+        if took >= cap:
             # 单源配额截断: 池里还有没存上的窗内候选 → 它们的快照不许提交,
             # 入口页快照也不许提交(否则下一轮整源跳过 → 候选永久出局)
             truncated = True
@@ -385,10 +450,11 @@ def process_source(ctx, tier, cn, en, sid, entry_url, today, fetch_fn, transport
             res.log.append("| %s | 配额截断 | 当日总上限已满, 未存档候选留待下轮重驱 |" % sid)
         else:
             res.log.append("| %s | 配额截断 | 单源上限 %d 已满, 未存档候选留待下轮重驱 |"
-                           % (sid, ctx['max_per_source']))
+                           % (sid, cap))
     if took == 0:
-        res.log.append("| %s | 无窗口内条目 | 链接 %d, 列表页带窗内日期 %d, 文章页验证通过 %d |"
-                       % (sid, len(links), len(confirmed), len(fetched)))
+        res.log.append("| %s | 无窗口内条目 | 链接 %d, 列表页带窗内日期 %d, 文章页验证通过 %d%s |"
+                       % (sid, len(links), len(confirmed), len(fetched),
+                          (", 标题预筛挡掉 %d" % n_junk) if n_junk else ""))
     res.status = 'changed' if took else 'unchanged'
     _commit_snapshots(truncated=truncated)
     return res
@@ -411,10 +477,11 @@ def _append_candidate(ctx, rec):
 
 
 def load_source_options():
-    """逐源的取数选项 {sid: {...}} —— 目前只有 attention_filter(关注面过滤链)。
+    """逐源的取数选项 {sid: {...}} —— attention_filter(关注面过滤链)与 max_per_source
+    (该源的存档配额, 2026-12-19)。
 
-    刻意做成"生效且可见": 未知过滤器名会告警并回退默认链, 不静默忽略 ——
-    配置写了却不生效正是本仓库反复吃过的亏。
+    刻意做成"生效且可见": 未知过滤器名会告警并回退默认链, 非法的配额值会告警并
+    回退默认配额 —— 配置写了却不生效正是本仓库反复吃过的亏。
     """
     options = {}
     try:
@@ -424,23 +491,41 @@ def load_source_options():
         return options
 
     for sid, meta in scan_targets.parse_sources(text).items():
+        opts = options.get(sid, {})
         chain = scan_targets.parse_attention_filter(meta.get('attention_filter'))
-        if not chain:
-            continue
-        unknown = [k for k in chain if k not in filters.FilterBase.__subclasses__]
-        if unknown:
-            print("[policy_fetch][WARN] 源 %s 的 attention_filter 含未知过滤器 %s, 回退默认链"
-                  % (sid, unknown))
-            continue
-        options[sid] = {'attention_filter': chain}
+        if chain:
+            unknown = [k for k in chain if k not in filters.FilterBase.__subclasses__]
+            if unknown:
+                print("[policy_fetch][WARN] 源 %s 的 attention_filter 含未知过滤器 %s, 回退默认链"
+                      % (sid, unknown))
+            else:
+                opts['attention_filter'] = chain
+        # 值后的行尾注释(`max_per_source: 5   # 说明`)不算值; 只对这个数值键做,
+        # url/alt_urls 里出现 # 是合法字符, 不能一刀切。
+        cap_raw = str(meta.get('max_per_source') or "").split("#", 1)[0].strip()
+        if cap_raw:
+            try:
+                cap = int(cap_raw)
+            except ValueError:
+                cap = -1
+            if cap < 1 or cap > 20:
+                print("[policy_fetch][WARN] 源 %s 的 max_per_source=%r 不在 1~20, 回退默认配额"
+                      % (sid, cap_raw))
+            else:
+                opts['max_per_source'] = cap
+        if opts:
+            options[sid] = opts
     return options
 
 
 def run(date_str, max_per_source=DEFAULT_MAX_PER_SOURCE, max_total=DEFAULT_MAX_TOTAL,
-        max_archives_per_day=0, conditional=True, transport=None, log=print):
+        max_archives_per_day=0, conditional=True, transport=None, log=print,
+        verify_per_source=DEFAULT_VERIFY_PER_SOURCE, recheck_seen=DEFAULT_RECHECK_SEEN):
     """跑一轮取数。返回 (状态汇总 dict, 逐源日志行列表)。
 
     transport: 可注入的传输层(测试用假传输); 缺省走 probe_channels 的 curl 四层降级。
+    verify_per_source: 每源每轮最多验多少个"没见过"的无日期文章链接(队列轮转预算)。
+    recheck_seen: 每源每轮最多复查多少个"已见过"的无日期文章链接(最久没查的优先)。
     """
     today = datetime.date.fromisoformat(date_str)
     raw_dir = os.path.join(DATA_DIR, "raw", date_str)
@@ -473,6 +558,8 @@ def run(date_str, max_per_source=DEFAULT_MAX_PER_SOURCE, max_total=DEFAULT_MAX_T
         'attention_filter': DEFAULT_ATTENTION_FILTER,
         'source_options': source_options,
         'max_per_source': max_per_source,
+        'verify_per_source': max(0, int(verify_per_source)),
+        'recheck_seen': max(0, int(recheck_seen)),
         'max_total': max_total,
         'max_archives_per_day': max_archives_per_day,
         'already': collect_mod.count_archives(raw_dir),
@@ -622,6 +709,12 @@ def main():
     ap = argparse.ArgumentParser(description="urlwatch 内核取数器(条件请求 + 关注面变更判定)")
     ap.add_argument("--date", default=biz_today(), help="业务日期 YYYY-MM-DD(默认东八区今天)")
     ap.add_argument("--max-per-source", type=int, default=DEFAULT_MAX_PER_SOURCE)
+    ap.add_argument("--verify-per-source", type=int, default=DEFAULT_VERIFY_PER_SOURCE,
+                    help="每源每轮最多验多少个没见过的无日期文章链接(默认 %d; 0=不验新链接)"
+                         % DEFAULT_VERIFY_PER_SOURCE)
+    ap.add_argument("--recheck-seen", type=int, default=DEFAULT_RECHECK_SEEN,
+                    help="每源每轮最多复查多少个已见过的无日期文章链接, 最久没查的优先"
+                         "(默认 %d; 0=不复查)" % DEFAULT_RECHECK_SEEN)
     ap.add_argument("--max-total", type=int, default=DEFAULT_MAX_TOTAL)
     ap.add_argument("--max-archives-per-day", type=int, default=None,
                     help="透传 collect.py 的当日存档条数上限(默认 0=不限)")
@@ -665,7 +758,9 @@ def main():
 
     try:
         summary, log_lines = run(args.date, args.max_per_source, args.max_total, cap,
-                                 conditional=not args.no_conditional)
+                                 conditional=not args.no_conditional,
+                                 verify_per_source=args.verify_per_source,
+                                 recheck_seen=args.recheck_seen)
     except (OSError, ValueError) as exc:
         print("[policy_fetch][错误] %s" % exc)
         return 2
@@ -676,11 +771,13 @@ def main():
         for line in log_lines:
             f.write(line + "\n")
 
-    print("[policy_fetch] %s: 新存档 %d 条; 源 %d(存活 %d/变更 %d/未变 %d/失败 %d)%s"
+    n_junk = sum(1 for l in log_lines if "| 标题预筛 |" in l)
+    print("[policy_fetch] %s: 新存档 %d 条; 源 %d(存活 %d/变更 %d/未变 %d/失败 %d)%s%s"
           % (args.date, summary['archives'], summary['sources_total'],
              summary['sources_alive'], summary['sources_changed'],
              summary['sources_unchanged'], summary['sources_dead'],
-             ", 触顶停止" if summary.get('capped') else ""))
+             ", 触顶停止" if summary.get('capped') else "",
+             (", 标题预筛挡掉 %d 条" % n_junk) if n_junk else ""))
     if summary['infra_failure']:
         print("[policy_fetch][严重] 存活源 0 —— 判基础设施故障(不是安静日), 不得推送「今日无新增」。")
         return 3

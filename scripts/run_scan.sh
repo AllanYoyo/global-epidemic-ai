@@ -135,6 +135,12 @@ export EXTRACT_API_KEY_ENV="${EXTRACT_API_KEY_ENV:-MINIMAX_CN_API_KEY}"
 export EXTRACT_CARRY_DAYS="${EXTRACT_CARRY_DAYS:-3}"
 export EXTRACT_CARRY_MAX="${EXTRACT_CARRY_MAX:-20}"
 export EXTRACT_CARRY_MAX_ATTEMPTS="${EXTRACT_CARRY_MAX_ATTEMPTS:-3}"
+# 跨天已拒记忆(2026-12-19): 近 7 天已有 ≥2 个日子被判非政策的同一文档不再重判
+# (省掉约三分之一的重复调用)。EXTRACT_REJECT_MEMORY_DAYS=0 一键关闭; HITS 不要调
+# 成 1 —— 「拒过一次就跳」会压掉靠第二次判定救回的真政策(哈萨克斯坦 Add.1 实证,
+# 见 extract_records.py 该常量的说明)。
+export EXTRACT_REJECT_MEMORY_DAYS="${EXTRACT_REJECT_MEMORY_DAYS:-7}"
+export EXTRACT_REJECT_MEMORY_HITS="${EXTRACT_REJECT_MEMORY_HITS:-2}"
 
 # 抽取通道的 key 必须**显式 export**。上面的 source(第 108 行)没带 set -a,
 # 变量只是 shell 变量, **不会传进 python3 子进程** —— 生产实测(2026-11-18 上线当场):
@@ -566,23 +572,43 @@ if [ -n "${HERMES_RUN_CMD:-}" ]; then
           echo "[严重] 取数全挂(存活源 0) —— 判基础设施故障(不是安静日), 不得推送「今日无新增」"
         fi
       fi
+      # ---- 骨干源成败登记(2026-12-19, 闭环 known-issues M54) ----
+      # 两个骨干都是 fail-open: 失败只打一行 WARN。M53 那种每轮必挂的故障因此在
+      # 生产连跑 7 天没人发现。现在每轮把成败交给 backbone_health.py 登记, 文末终检
+      # 打印台账: 连续失败 ≥2 轮 → 本轮标红(报告照常出, 但不再静默)。
+      # 注意 rc 的取法: 不能写 `cmd || echo ...` 再取 $? —— 那是 echo 的退出码。
+      BB_EPING_RC=skipped
       # ---- ePing 通报骨干(2026-10-31 挂接, 确定性零 LLM, fail-open) ----
       # WTO 官方 API 按 watch 成员拉 SPS/TBT 通报 —— 政策法规变化的官方载体,
       # 与国别源主取数互补(国别站点是主干, ePing 是骨干增强)。未配
       # EPING_API_KEY(~/.hermes/.env)或拉取失败都不阻塞主取数, 只留痕下轮重试。
       if [ -n "${EPING_API_KEY:-}" ]; then
         echo "[$(date '+%F %T')] ePing 通报拉取(WTO API)..."
-        "$PY" "$REPO/scripts/fetch_eping.py" --date "$SCAN_DATE" --archive \
-          || echo "[WARN] ePing 拉取失败(不阻塞主取数, 下轮重试)"
+        "$PY" "$REPO/scripts/fetch_eping.py" --date "$SCAN_DATE" --archive
+        BB_EPING_RC=$?
+        if [ "$BB_EPING_RC" -ne 0 ]; then
+          echo "[WARN] ePing 拉取失败(不阻塞主取数, 下轮重试)"
+        fi
       fi
-      # ---- EUR-Lex 通报源(2026-11-15 建源, 暂停挂接) ----
+      "$PY" "$REPO/scripts/backbone_health.py" --record --date "$SCAN_DATE" \
+        --source eping --rc "$BB_EPING_RC" >/dev/null 2>&1 || true
       # ---- EUR-Lex 通报源(2026-11-17 Web Services 版, fail-open) ----
       # 发现层=SOAP doQuery(PD>=日期, 凭据 EURLEX_WS_USER/PASSWORD 在
       # ~/.hermes/.env); 获取层=CELLAR 内容协商; 过滤=食品黑名单优先。
       # 凭据缺失或拉取失败都不阻塞主取数, 只留痕下轮重试。
       echo "[$(date '+%F %T')] EUR-Lex 通报拉取(CELLAR)..."
-      "$PY" "$REPO/scripts/fetch_eurlex.py" --date "$SCAN_DATE" --archive \
-        || echo "[WARN] EUR-Lex 拉取失败(不阻塞主取数, 下轮重试)"
+      "$PY" "$REPO/scripts/fetch_eurlex.py" --date "$SCAN_DATE" --archive
+      BB_EURLEX_RC=$?
+      case "$BB_EURLEX_RC" in
+        0) ;;
+        # 3 = 凭据未配置: 既不是成功也不是失败, 台账记「未跑」。不能记成成功 ——
+        # 没配凭据的机器会在台账上天天显示 ○。
+        3) echo "[提示] EUR-Lex 凭据未配置(EURLEX_WS_USER/PASSWORD), 本轮跳过"
+           BB_EURLEX_RC=skipped ;;
+        *) echo "[WARN] EUR-Lex 拉取失败(不阻塞主取数, 下轮重试)" ;;
+      esac
+      "$PY" "$REPO/scripts/backbone_health.py" --record --date "$SCAN_DATE" \
+        --source eurlex --rc "$BB_EURLEX_RC" >/dev/null 2>&1 || true
       else
       # ---- 死通道跳过名单(2026-10-23 引入, 确定性) ----
       # 10-22/10-23 实测: 约 20 个通道连续两日一字不差地不可用(403/连接失败/
@@ -827,6 +853,9 @@ $HEALTH_BLOCK"
       if [ "$RC" -eq 0 ] && [ -f "$FETCH_DIR/extracted-policy.jsonl" ]; then
         "$PY" "$REPO/scripts/normalize.py" --input "$FETCH_DIR/extracted-policy.jsonl" \
           --out "$DATA_DIR/events/$SCAN_DATE/" --db --max-age-days 7 || RC=$?
+        # 入库段跑完(0=全成功 / 2=有拒收但流程完成): 当日「已抽取」的存档就都有了
+        # 去向(新入库 / 合并更新 / 入库闸门拒收), 终检可按「有定论」计(见文末)。
+        if [ "$RC" -eq 0 ] || [ "$RC" -eq 2 ]; then NORM_OK=1; fi
       fi
       # rc=2 = 部分成功(有校验失败/旧闻拒收, 但该入的都入了) —— 继续研判与出报,
       # 不得当作整轮失败(2026-11-06 实锤: 1 条缺 country_en → 旧口径 rc=1 →
@@ -855,6 +884,11 @@ $HEALTH_BLOCK"
         echo "[失败] 确定性加工/推送异常(加工 rc=$RC, 推送 rc=$PR_RC)"
         RC=1
       else
+        # 入库段的 rc=2(部分成功: 有校验失败/旧闻拒收)走到这里已经消化完 —— 报出了、
+        # 推成了。**必须归零**: 文末终检只认 RC=0, 不归零就会被当成「Agent 退出码 2」
+        # 判整轮失败(2026-12 生产实测: 近一个月 11 天假失败 —— 日报其实 07:33 就推出
+        # 去了, cron 却天天记失败、天天"撤销全量声明", 真失败混在里面看不出来)。
+        RC=0
         echo "[$(date '+%F %T')] 确定性加工完成(单轮微调用, 无 Agent 会话)"
       fi
     else
@@ -886,6 +920,7 @@ $HEALTH_BLOCK"
   PUSH_FLAG="$DATA_DIR/reports/.pushed/$SCAN_DATE.flag"
   PENDING_FLAG="$DATA_DIR/reports/.review-pending/$SCAN_DATE.flag"
   MISSING=""
+  NORM_OK="${NORM_OK:-0}"
   _fresh "$REPORT_MD" || MISSING="$MISSING 日报Markdown"
   case "$SCOPE" in
     broadcast) _fresh "$PUSH_FLAG" || MISSING="$MISSING 推送标记(.pushed)" ;;
@@ -909,6 +944,16 @@ $HEALTH_BLOCK"
   if [ "${FETCH_INFRA:-0}" = "1" ]; then
     MISSING="$MISSING 取数全挂(存活源 0, 基础设施故障而非安静日)"
   fi
+  # ---- 骨干源连续失败终检(2026-12-19, 闭环 known-issues M54) ----
+  # ePing / EUR-Lex 是 fail-open 的骨干增强, 单日失败只打 WARN。台账按天累计:
+  # 任一骨干连续失败 ≥2 轮 → 计入 MISSING(报告照常出并推送, 但这一轮明确标红,
+  # 不再"静默断流 7 天没人知道")。台账读不到(新部署首日)按无记录处理, 不误报。
+  if ! BB_REPORT="$("$PY" "$REPO/scripts/backbone_health.py" --check --date "$SCAN_DATE" 2>&1)"; then
+    printf '%s\n' "$BB_REPORT"
+    MISSING="$MISSING 骨干源连续失败达断流阈值(见上方骨干源台账)"
+  else
+    printf '%s\n' "$BB_REPORT"
+  fi
   # ---- 当日入库条数终检(2026-10-22, 假成功的最后一道口子) ----
   # 实机复现: 阶段 2 加工超时被杀, 但 Agent 在被杀前一刻跑完了 report.py, 于是
   # 日报 md/xlsx/docx 三件套齐全且新鲜 -> 产物校验通过 -> rc=0「跑批成功」,
@@ -923,19 +968,43 @@ $HEALTH_BLOCK"
       ''|*[!0-9]*) NEW_N=0 ;;
     esac
     if [ "$NEW_N" -eq 0 ]; then
-      # 台账过滤放行口(2026-11-25, known-issues M49): ePing 骨干回看 7 天窗口,
-      # 同一通报逐日重存档; 抽取段对内容已在台账的存档全部跳过后, 库里没有
-      # first_seen=当天 —— 这是**合法的安静日**, 不是"取到了东西却没入库"。
-      # 抽取段把跳过数写进 extract-skip.json, 全部存档都被跳过才放行;
-      # 文件缺失或数字解析失败按 0 处理(走保守方向判失败, 不静默放行)。
-      SKIP_N="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("ledger_skip", 0))' "$DATA_DIR/raw/$SCAN_DATE/extract-skip.json" 2>/dev/null)"
-      case "$SKIP_N" in
-        ''|*[!0-9]*) SKIP_N=0 ;;
+      # 安静日放行口径(2026-11-25 known-issues M49 引入; 2026-12-19 扩):
+      # ePing 骨干回看 7 天窗口, 同一通报逐日重存档; 抽取段对内容已在台账的存档
+      # 全部跳过后, 库里没有 first_seen=当天 —— 这是**合法的安静日**, 不是"取到了
+      # 东西却没入库"。抽取段把当日每份存档的去向写进 extract-skip.json, 四类
+      # "已有定论、按构造不会产生当日新增"的存档都算定论:
+      #   ledger_skip   内容已在台账(重存档不重抽)
+      #   recent_reject 近 7 天已有 ≥2 天判非政策/超口径(跨天已拒记忆, 不重判)
+      #   rejected      当天模型/闸门拒收 —— "今天取到的全是非政策"同样是安静日
+      #     (旧口径只认台账跳过: 12-06、12-14 存档 25/29 条全被拒收, 被判
+      #      「取到了东西却没入库」记失败, 其实日报照常出、照常推)。
+      #   extracted     当天抽取成功且**入库段本轮跑完**(NORM_OK): 新入库 / 合并更新
+      #     (不产生当日新增) / 入库闸门拒收, 三种都不产生当日新增。入库段没跑完时
+      #     不计 —— 「抽取成功但入库没跑」正是 10-22 假成功的形状, 不能放行。
+      # 全部存档都有定论才放行; 文件缺失或字段解析失败按 0 处理(走保守方向判
+      # 失败, 不静默放行)。
+      SKIP_PARTS="$("$PY" -c 'import json,sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    d = {}
+g = lambda k: max(int(d.get(k) or 0), 0)
+print(g("ledger_skip"), g("recent_reject"), g("rejected"), g("extracted"))' "$DATA_DIR/raw/$SCAN_DATE/extract-skip.json" 2>/dev/null)"
+      SKIP_LEDGER=0; SKIP_RECENT=0; SKIP_REJECTED=0; SKIP_EXTRACTED=0
+      case "$SKIP_PARTS" in
+        *[!0-9\ ]*) ;;
+        *) read -r SKIP_LEDGER SKIP_RECENT SKIP_REJECTED SKIP_EXTRACTED <<< "$SKIP_PARTS" ;;
       esac
+      for _v in "$SKIP_LEDGER" "$SKIP_RECENT" "$SKIP_REJECTED" "$SKIP_EXTRACTED"; do
+        case "$_v" in ''|*[!0-9]*) SKIP_LEDGER=0; SKIP_RECENT=0; SKIP_REJECTED=0; SKIP_EXTRACTED=0 ;; esac
+      done
+      SKIP_DONE_EXTRACTED=0
+      if [ "$NORM_OK" = "1" ]; then SKIP_DONE_EXTRACTED="$SKIP_EXTRACTED"; fi
+      SKIP_N=$((SKIP_LEDGER + SKIP_RECENT + SKIP_REJECTED + SKIP_DONE_EXTRACTED))
       if [ "$SKIP_N" -ge "${RAW_N}" ]; then
-        echo "[$(date '+%F %T')] 当日存档 ${RAW_N} 条全部为已入库通报的重存档(台账过滤跳过 ${SKIP_N} 条) —— 判安静日, 允许「今日无新增」"
+        echo "[$(date '+%F %T')] 当日存档 ${RAW_N} 条全部已有定论(台账跳过 ${SKIP_LEDGER} / 近期已拒 ${SKIP_RECENT} / 本轮拒收 ${SKIP_REJECTED} / 已抽取入库 ${SKIP_DONE_EXTRACTED}) —— 判安静日, 允许「今日无新增」"
       else
-        MISSING="$MISSING 当日入库 0 条(本轮存档 ${RAW_N} 条却一条没进库)"
+        MISSING="$MISSING 当日入库 0 条(本轮存档 ${RAW_N} 条, 有定论的仅 ${SKIP_N} 条)"
       fi
     else
       echo "[$(date '+%F %T')] 当日入库计数: $NEW_N 条"

@@ -26,6 +26,7 @@
 """
 
 import argparse
+import collections
 import datetime
 import glob
 import json
@@ -38,7 +39,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, unquote_plus
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from normalize import biz_today, biz_now, DATA_DIR
@@ -108,6 +109,30 @@ EXTRACT_CLI_SAFE = os.environ.get("EXTRACT_CLI_SAFE", "1") not in ("0", "false",
 EXTRACT_CARRY_DAYS = int(os.environ.get("EXTRACT_CARRY_DAYS", "3") or 0)
 EXTRACT_CARRY_MAX = int(os.environ.get("EXTRACT_CARRY_MAX", "20") or 20)
 EXTRACT_CARRY_MAX_ATTEMPTS = int(os.environ.get("EXTRACT_CARRY_MAX_ATTEMPTS", "3") or 3)
+
+# ---- 跨天"已拒记忆"(2026-12-19 新增) ----
+#
+# 洞在哪(生产实测 11-26 ~ 12-19): rejected-policy.jsonl 只认**当天**。ePing 骨干回看
+# 7 天窗口, 同一份通报逐日重存档; 第一天被模型判非政策, 第二天重存档又原样送进
+# LLM 再判一次 —— 近 30 天 505 次拒收判定里 172 次(34%)是**前 7 天已拒过的同一
+# 文档**, 白烧调用不说, 重判还是一次掷骰子(与 M49 的假新增同形, 只是发生在
+# 拒收侧)。
+#
+# 修法: 主抽取与补抽都跳过"最近 N 天已被判非政策/超口径 **≥ EXTRACT_REJECT_MEMORY_HITS
+# 个不同日子**"的文档(按文档键, 与台账过滤同一套键)。
+#
+# **阈值必须是 2, 不能是 1(2026-12-19 上线前在生产库上实测)**: 近 30 天里有 1 例
+# 同一 URL「昨天拒收、今天抽取成功」—— 哈萨克斯坦解除美国俄勒冈州/西弗吉尼亚州
+# 禽类及禽产品临时进口限制(G/SPS/N/KAZ/160/Add.1)。两天的存档正文**逐字节相同**,
+# 只是模型两次输出不同: 12-11 那次 source_quote/products 只落到「饲料添加剂」上,
+# 被 scope_guard 判成食安拒收; 12-12 重判时带出了检疫信号, 入库成一条**真政策**。
+# 「拒过一次就跳过」会把它永久压掉 —— 且此后条件请求 304、存档不再重抓, 连 N 天后
+# 重判的机会都没有。所以每份文档保留**一次独立的第二次判定**(与旧行为一致的自愈
+# 机会), 两次都判非政策才不再送。代价: 阈值 2 比阈值 1 少省三分之一(112 vs 172 次
+# / 30 天, 按文档键的拒收天数分布实测), 换的是这道闸不丢真政策。
+# 0 = 关闭(退回旧行为); 1 = 拒过即跳(不建议, 仅对照用)。
+EXTRACT_REJECT_MEMORY_DAYS = int(os.environ.get("EXTRACT_REJECT_MEMORY_DAYS", "7") or 0)
+EXTRACT_REJECT_MEMORY_HITS = max(1, int(os.environ.get("EXTRACT_REJECT_MEMORY_HITS", "2") or 1))
 
 # .env 路径可覆盖(与 fetch_eping.HERMES_ENV_PATH / push_scope.HERMES_ENV_PATH 同纪律):
 # 默认 ~/.hermes/.env, 测试与隔离环境可指向别处 —— 否则断言"无 key 行为"的用例会
@@ -939,6 +964,30 @@ def _write_usage(raw_dir, date_str, backend, model, st, times):
     return row
 
 
+def _is_quota_error(out):
+    """调用失败文本是否表示"账号额度用尽"(与具体数字码解耦, 新码只加词)。
+
+    2026-12-19 补: 原来只认 "429" / "Token Plan" 字样。12-03 生产实测
+    `HTTP 402: {... "type": "insufficient_balance_error" ...}`(套餐打满后
+    按量余额也不足)—— 不在词表里 → 不当额度中断 → 每份都原样重试一次再失败,
+    一轮 64 份烧了 91 次调用。余额不足与套餐耗尽是同一类事: 剩余文档留待下轮,
+    不烧重试。
+    """
+    s = str(out or "")
+    return ("429" in s or "Token Plan" in s
+            or "HTTP 402" in s or "insufficient_balance" in s
+            or "insufficient balance" in s or "余额不足" in s)
+
+
+def _quota_label(out):
+    """额度中断的留痕短语(进 search-log 与控制台)。"""
+    s = str(out or "")
+    if ("HTTP 402" in s or "insufficient_balance" in s
+            or "insufficient balance" in s or "余额不足" in s):
+        return "账户余额不足(402)"
+    return "Token Plan 耗尽(429)"
+
+
 def _extract_one(prompt, url):
     """跑一份抽取(最多两次)。返回 (rec|None, err|None, elapsed秒, quota_hit)。
 
@@ -947,7 +996,8 @@ def _extract_one(prompt, url):
 
     重试策略(2026-11-18, M3.1-Flash 截断对策): 第一次原样问, 第二次**加预算**
     再问(max_tokens × 2)—— 原样重问只会再截断一次。
-    429(Token Plan 耗尽)不重试, 立刻返回 quota_hit=True, 由调用方决定停不停。
+    429(Token Plan 耗尽)/402(余额不足)不重试, 立刻返回 quota_hit=True, 由调用方
+    决定停不停。
     """
     last = "未知"
     t0 = time.time()
@@ -965,9 +1015,62 @@ def _extract_one(prompt, url):
             last = "输出不合规格: %s" % err
         else:
             last = "调用失败 rc=%s: %s" % (rc, _clean(out)[:120])
-            if "429" in out or "Token Plan" in out:
+            if _is_quota_error(out):
                 return None, last, time.time() - t0, True
     return None, last, time.time() - t0, False
+
+
+def _day_urls(date_str, name, key):
+    """当天某个 jsonl 里的 URL 集合(跨多次运行累计, 重复行无妨)。"""
+    out = set()
+    path = os.path.join(DATA_DIR, "raw", date_str, name)
+    if not os.path.isfile(path):
+        return out
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                u = (row.get(key) if key == "url" else (row.get("source") or {}).get("url"))
+                if u:
+                    out.add(u)
+    except OSError:
+        pass
+    return out
+
+
+def day_tally(date_str, ledger_keys, reject_keys):
+    """当日**每份存档**的去向账(按 URL 计数, 每份只归一类, 跨多次运行累计)。
+
+    为什么需要: run_scan 终检靠「当日入库 0 条」区分安静日与流程中断, 判定
+    依据是"是不是每份存档都有了定论"。旧的状态文件只记**本轮**的三格(台账跳过/
+    抽成/失败), 一天跑两轮就与事实对不上; 这里按当日存档逐份归类:
+      extracted     = 当天已抽成(extracted-policy.jsonl)
+      rejected      = 当天模型/闸门拒收(rejected-policy.jsonl)
+      recent_reject = 近 N 天已拒(跨天已拒记忆跳过, 2026-12-19)
+      ledger_skip   = 内容已在台账(M49 台账过滤跳过)
+      pending       = 其余 —— 抽取失败/429 留待下轮/还没轮到
+    前四类是"按构造不可能在今天进库"的合法安静日; pending > 0 才是流程没走完。
+    """
+    ext = _day_urls(date_str, "extracted-policy.jsonl", "source")
+    rej = _day_urls(date_str, "rejected-policy.jsonl", "url")
+    t = collections.Counter()
+    for _mp, _meta, url, _body in load_archives(date_str):
+        if not url:
+            t["no_url"] += 1
+        elif url in ext:
+            t["extracted"] += 1
+        elif url in rej:
+            t["rejected"] += 1
+        elif reject_keys and _doc_key(url) in reject_keys:
+            t["recent_reject"] += 1
+        elif ledger_keys and _doc_key(url) in ledger_keys:
+            t["ledger_skip"] += 1
+        else:
+            t["pending"] += 1
+    return t
 
 
 def extract(date_str, log=print):
@@ -991,10 +1094,24 @@ def extract(date_str, log=print):
             "(不重抽, first_seen 不再被刷新成当天)" % n_ledger_skip)
         for _mp, _meta, s_url, _body in skipped:
             _log_line(raw_dir, "| 抽取 | 已在台账 | %s |" % s_url)
+    # ---- 跨天已拒记忆(2026-12-19) ----
+    # 窗口内同一份文档已被判非政策 ≥ EXTRACT_REJECT_MEMORY_HITS 个日子就不再送 LLM
+    # (与台账过滤同一套文档键)。阈值默认 2: 留一次独立的第二次判定 —— 见该常量
+    # 的说明(同一正文两次输出不同, 第一次被误拒的哈萨克斯坦 Add.1 靠重判救回)。
+    reject_keys = recent_rejected_keys(date_str)
+    archives, rej_skipped = partition_by_ledger(archives, reject_keys)
+    n_reject_skip = len(rej_skipped)
+    if n_reject_skip:
+        log("[extract_records] 已拒记忆: 跳过 %d 份近 %d 天已有 %d 天判非政策/超口径的文档"
+            "(不再重判; 每份文档保留过一次独立的第二次判定)"
+            % (n_reject_skip, EXTRACT_REJECT_MEMORY_DAYS, EXTRACT_REJECT_MEMORY_HITS))
+        for _mp, _meta, s_url, _body in rej_skipped:
+            _log_line(raw_dir, "| 抽取 | 近期已拒 | %s |" % s_url)
     if not archives:
-        log("[extract_records] %s: 无待抽取存档(共 %d 份, 已抽 %d, 台账已有 %d)"
-            % (date_str, len(load_archives(date_str)), len(skip), n_ledger_skip))
-        _write_skip_state(raw_dir, n_ledger_skip, 0, 0)
+        tally = day_tally(date_str, ledger_keys, reject_keys)
+        log("[extract_records] %s: 无待抽取存档(共 %d 份, 已抽 %d, 台账已有 %d, 近期已拒 %d)"
+            % (date_str, len(load_archives(date_str)), len(skip), n_ledger_skip, n_reject_skip))
+        _write_skip_state(raw_dir, tally, 0)
         return 0, 0
     backend = backend_name()
     workers = max(1, EXTRACT_WORKERS)
@@ -1066,16 +1183,16 @@ def extract(date_str, log=print):
                 n_skip += 1
                 log("[extract_records][WARN] 跳过: %s (%s)" % (url[:60], err))
             elif status == "quota":
-                # Token Plan 耗尽: 本份记失败, 剩余文档不烧重试(留待下轮)
-                # 注意: 这里的 429 是 **MiniMax 账号的 Token Plan 套餐上限**
-                # (报错原文: "已达到 Token Plan 用量上限: 请升级 Token Plan 套餐或购买
-                # 积分补充用量 (2056)"), 不是我们的内部预算闸门 —— token_budget.py
-                # 此刻可能还显示"预算内"。两码事, 别混。
+                # 额度用尽(Token Plan 429 / 余额不足 402): 本份记失败, 剩余文档不烧
+                # 重试(留待下轮)。注意: 这里的 429 是 **MiniMax 账号的 Token Plan
+                # 套餐上限**(报错原文: "已达到 Token Plan 用量上限: 请升级 Token Plan
+                # 套餐或购买积分补充用量 (2056)"), 不是我们的内部预算闸门 ——
+                # token_budget.py 此刻可能还显示"预算内"。两码事, 别混。
                 n_fail += 1
-                _log_line(raw_dir, "| 抽取 | 中断 | Token Plan 耗尽(429) |")
-                log("[extract_records][WARN] Token Plan 耗尽(账号套餐上限, 非内部预算), "
-                    "剩余 %d 份留待下轮"
-                    % (len(archives) - n_ok - n_fail - n_skip))
+                label = _quota_label(err)
+                _log_line(raw_dir, "| 抽取 | 中断 | %s |" % label)
+                log("[extract_records][WARN] %s(账号额度, 非内部预算), 剩余 %d 份留待下轮"
+                    % (label, len(archives) - n_ok - n_fail - n_skip))
             else:
                 n_fail += 1
                 # 失败行必须写**完整** URL: failed_attempts 以整行抓 URL 作计数键,
@@ -1093,7 +1210,7 @@ def extract(date_str, log=print):
     log("[extract_records] 用量: 调用 %d 次 输入 %d / 输出 %d token | 单份 p50=%.1fs p90=%.1fs max=%.1fs"
         % (row["calls"], row["input_tokens"], row["output_tokens"],
            row["p50_sec"], row["p90_sec"], row["max_sec"]))
-    _write_skip_state(raw_dir, n_ledger_skip, n_ok, n_fail)
+    _write_skip_state(raw_dir, day_tally(date_str, ledger_keys, reject_keys), n_fail)
     return n_ok, n_fail
 
 
@@ -1118,6 +1235,31 @@ def _log_line(raw_dir, line):
 # 用户 2026-11-18 指示: "明天检索时别把刚检索的新内容给丢了" —— 这里补的就是它。
 
 
+# 查询串里**不承载文档身份**的装饰参数: 语言版本 / 来源跟踪 / 缓存戳。除这些之外
+# 的参数(?id= / ?elementPk= / ?docid= …)是另一份文档的身份, 必须留在键里。
+_COSMETIC_QUERY_KEY = re.compile(
+    r"^(utm_[a-z0-9_]+|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|ref|referrer|src|"
+    r"lang|language|locale|l|v|ver|version|_cachebuster|cachebuster|t|ts|timestamp|"
+    r"_)$", re.I)
+
+
+def _query_identity(url):
+    """非 WTO 链接的查询串身份: 去掉装饰参数, 余下的按键名排序(写法微差归一)。"""
+    parts = (url or "").split("?", 1)
+    if len(parts) < 2:
+        return ""
+    items = []
+    for part in parts[1].split("#", 1)[0].split("&"):
+        if not part:
+            continue
+        k, _sep, v = part.partition("=")
+        k = unquote_plus(k.strip()).lower()
+        if _COSMETIC_QUERY_KEY.match(k):
+            continue
+        items.append((k, unquote_plus(v.strip())))
+    return "&".join("%s=%s" % kv for kv in sorted(items))
+
+
 def _doc_key(url):
     """文档键: 同一份 WTO 通报的多个附件(_s/_e/_x.pdf)共用编号(26_xxxxx)。
 
@@ -1130,6 +1272,14 @@ def _doc_key(url):
     6 个键(一个键压 38 条) —— 台账键集合被污染, 补抽的"已在台账"判定会把
     所有 docs.wto.org 存档误判成同一份文档。DDFDocuments/ 路径段与 ePing
     viewData 参数(旧 Agent 时代链接)各自编码通报文号, 提出来做键。
+
+    其余链接(2026-12-19 修): 去掉 # 与尾斜杠, 查询串**只去装饰参数**
+    (`_COSMETIC_QUERY_KEY`)。旧版对非 WTO 链接一律整段去查询串, 于是
+    `/notices?id=1` 与 `/notices?id=2`、BICON 的 `?elementPk=A` 与 `?elementPk=B`
+    互相同键 —— 台账里进过一条, 其余全部被判"已在台账"**永不再抽**(12-06 审计
+    登记的键碰撞隐患, 12-19 在生产库上实证: 484 个 URL 里有 3 个这样的键,
+    其中一个正是 BICON 的进境条件变更通知)。装饰参数(?lang=kk / ?lang=ru 的
+    语言版本)仍然归一, 同一条政策不会因写法微差被重复补抽。
     """
     m = re.search(r"/(26_\d{4,6})", url or "")
     if m:
@@ -1140,10 +1290,48 @@ def _doc_key(url):
     m = re.search(r"[?&]viewData=([^&\s]+)", url or "")
     if m:
         return "EP:" + unquote(m.group(1)).strip().upper()
-    # 其余: 去掉查询串与末尾斜杠 —— 容忍 ?/# 与尾斜杠的写法差异, 否则同一条
-    # 政策因为 URL 写法微差会被当成"没进过台账"而重复补抽。
-    u = (url or "").strip().split("?")[0].split("#")[0].rstrip("/")
-    return u
+    u = (url or "").strip().split("#")[0].rstrip("/")
+    ident = _query_identity(u)
+    return u.split("?", 1)[0] + (("?%s" % ident) if ident else "")
+
+
+def recent_rejected_keys(date_str, days=None, min_hits=None):
+    """最近 N 天(不含当天)被判非政策/超口径**至少 min_hits 个不同日子**的文档键集合。
+
+    按**不同的源日期**计次, 不按行数: 补抽的拒收会同时落执行日与源日期两份台账
+    (同一次判定), 按行数会把一次判定数成两次。读的是各天 rejected-policy.jsonl 的
+    顶层 `url`(拒收台账自己的格式)。读不到的日期目录直接跳过 —— 这道闸的方向是
+    "少烧重复调用", 拿不到记忆时退回旧行为(多判一次), 不中断抽取。
+
+    min_hits 缺省 = EXTRACT_REJECT_MEMORY_HITS(默认 2): 留一次独立的第二次判定,
+    见该常量的说明(哈萨克斯坦 Add.1 的实证)。
+    """
+    days = EXTRACT_REJECT_MEMORY_DAYS if days is None else days
+    hits = EXTRACT_REJECT_MEMORY_HITS if min_hits is None else max(1, min_hits)
+    counted = collections.defaultdict(set)     # 文档键 -> {拒收过的日子}
+    if days <= 0:
+        return set()
+    try:
+        base = datetime.date.fromisoformat(date_str)
+    except ValueError:
+        return set()
+    for back in range(1, days + 1):
+        d = (base - datetime.timedelta(days=back)).isoformat()
+        path = os.path.join(DATA_DIR, "raw", d, "rejected-policy.jsonl")
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        u = (json.loads(line) or {}).get("url")
+                    except ValueError:
+                        continue
+                    if u:
+                        counted[_doc_key(u)].add(d)
+        except OSError:
+            continue
+    return set(k for k, seen in counted.items() if len(seen) >= hits)
 
 
 def partition_by_ledger(archives, known_keys):
@@ -1167,18 +1355,32 @@ def partition_by_ledger(archives, known_keys):
     return pending, skipped
 
 
-def _write_skip_state(raw_dir, ledger_skip, extracted, failed):
-    """写抽取段状态文件(给 run_scan.sh 产物终检用, M49)。
+def _write_skip_state(raw_dir, tally, failed):
+    """写抽取段状态文件(给 run_scan.sh 产物终检用, M49; 2026-12-19 改为当日去向账)。
 
-    终检的「当日有存档但入库 0 条 = 流程断了」会误伤"当日存档全部是已入库
-    通报的重存档(全被台账过滤跳过)"的合法安静日 —— 终检读这份文件的
-    ledger_skip 放行。写失败不阻断抽取: 终检拿不到文件就走保守方向(判失败),
+    终检的「当日有存档但入库 0 条 = 流程断了」会误伤合法安静日。放行口径是
+    **每份存档都有了定论**:
+      ledger_skip   内容已在台账(M49, 重存档不重抽)
+      recent_reject 近 N 天已有 ≥ EXTRACT_REJECT_MEMORY_HITS 个日子判非政策/超口径
+                    (跨天已拒记忆, 2026-12-19; 默认 2 次 —— 留过第二次判定才算定论)
+      rejected      当天模型/闸门拒收 —— "今天取到的全是非政策"同样是安静日
+                    (旧口径只认台账跳过: 12-06、12-14 存档 25/29 条全被拒收的
+                    日子被记成「取到了东西却没入库」的失败, 其实日报照常出)
+    pending = 还没有定论的存档数(抽取失败/429 留待下轮), 只做留痕。
+    tally 来自 day_tally()(按当日存档逐份归类, 跨多次运行累计); failed 是**本轮**
+    的失败份数(保留旧字段)。写失败不阻断抽取: 终检拿不到文件就走保守方向(判失败),
     不会静默放行。
     """
     try:
         with open(os.path.join(raw_dir, "extract-skip.json"), "w", encoding="utf-8") as f:
-            json.dump({"ledger_skip": int(ledger_skip), "extracted": int(extracted),
-                       "failed": int(failed), "generated_at": biz_now()},
+            json.dump({"ledger_skip": int(tally.get("ledger_skip", 0)),
+                       "recent_reject": int(tally.get("recent_reject", 0)),
+                       "rejected": int(tally.get("rejected", 0)),
+                       "extracted": int(tally.get("extracted", 0)),
+                       "pending": int(tally.get("pending", 0)),
+                       "failed": int(failed),
+                       "reject_memory_days": EXTRACT_REJECT_MEMORY_DAYS,
+                       "generated_at": biz_now()},
                       f, ensure_ascii=False)
     except OSError as exc:
         print("[extract_records][WARN] 写 extract-skip.json 失败: %s" % exc)
@@ -1253,10 +1455,12 @@ def failed_attempts(date_str):
     return counts
 
 
-def pending_carry(date_str, days=None, limit=None, skip_keys=None):
+def pending_carry(date_str, days=None, limit=None, skip_keys=None, reject_keys=None):
     """最近 N 天里「已存档但从未抽成功、且内容不在台账里」的存档。
 
     返回 [(carry_from, meta_path, meta, url, body), ...], 从最近的一天往前排。
+    skip_keys = 台账文档键(已在台账的不补); reject_keys = 近期已拒文档键
+    (别的日子已有 ≥2 天判非政策的不补, 2026-12-19)。
     """
     days = EXTRACT_CARRY_DAYS if days is None else days
     limit = EXTRACT_CARRY_MAX if limit is None else limit
@@ -1279,6 +1483,9 @@ def pending_carry(date_str, days=None, limit=None, skip_keys=None):
             if fails.get(url, 0) >= EXTRACT_CARRY_MAX_ATTEMPTS:
                 continue
             if skip_keys and _doc_key(url) in skip_keys:
+                continue
+            # 跨天已拒记忆(2026-12-19): 这份存档在别的日子已多次被判非政策 → 不补
+            if reject_keys and _doc_key(url) in reject_keys:
                 continue
             out.append((d, mp, meta, url, body))
             if len(out) >= limit:
@@ -1306,9 +1513,10 @@ def run_carry(date_str, log=print):
         log("[extract_records][WARN] 跨天补抽: 读不到台账, 本轮放弃补抽"
             "(fail-safe: 宁可不补, 也不往台账塞近重复记录)")
         return 0, 0
-    pend = pending_carry(date_str, days=days, skip_keys=skip)
+    pend = pending_carry(date_str, days=days, skip_keys=skip,
+                         reject_keys=recent_rejected_keys(date_str))
     if not pend:
-        log("[extract_records] 跨天补抽: 无待补(最近 %d 天, 内容均已在台账或已处理)" % days)
+        log("[extract_records] 跨天补抽: 无待补(最近 %d 天, 内容均已在台账、已拒或已处理)" % days)
         return 0, 0
 
     today = biz_today()
@@ -1383,7 +1591,9 @@ def run_carry(date_str, log=print):
                     % (carry_from, (rec.get("title_cn") or url)[:60]))
             elif status == "quota":
                 n_fail += 1
-                _log_line(raw_dir, "| 补抽 | 中断 | Token Plan 耗尽(429) |")
+                _log_line(raw_dir, "| 补抽 | 中断 | %s |" % _quota_label(err))
+                log("[extract_records][WARN] 补抽遇额度中断(%s), 剩余留待下轮"
+                    % _quota_label(err))
             elif status == "skip":
                 pass
             else:

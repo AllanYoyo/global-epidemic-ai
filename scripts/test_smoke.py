@@ -13,6 +13,10 @@
 - scripts/risk.py: 四维加权合同(score / level / focus 三者一致, 0.05 容差)
 - scripts/push_report.py: 评审核闸门(2026-10-19 引入; REVIEW_CHANNEL + --review-approved
   两段式, 默认行为向后兼容, --message 自定义文本不走闸门)
+- 2026-12-19 扩容与可见性八项(E1-E5 / A1-A3): 跨天已拒记忆(阈值 2, 保住第二次判定) /
+  402 额度中断 / 文档键查询串身份 / 终检安静日口径(切出那段 shell 真执行) /
+  骨干源台账与 EUR-Lex 退出码 / 标题预筛 / 死源连死方向 / ePing SPS 免关键词预筛
+  (取数侧的队列轮转、逐源配额与标题预筛集成用例在 scripts/test_fetchlib.py)
 
 用法:
   python scripts/test_smoke.py            # 简洁输出
@@ -95,6 +99,36 @@ def _source_event(**overrides):
     }
     base.update(overrides)
     return base
+
+
+# ---- webapp.app 地理编码全局的快照/还原(测试密封, 2026-12-12) ----
+# 面板与 Geo 两类用例会直接改 webapp.app 的模块全局。unittest 按类名字母序加载,
+# 改了不还原 = 其后加载的用例类看到的是前者留下的状态(顺序依赖, 审计 T8 同族):
+# Geo* 两类跑完把 GEO_CACHE 指向已删除的临时路径, 紧随其后的 PanelApiCompressionTests
+# 就是在这份残留状态上跑的。用法: 动手改之前先 addCleanup(_snapshot_geo_globals(radar))。
+_GEO_GLOBALS = ("GEO_CACHE", "_geo_cache", "_geo_down_until", "_geo_last_call")
+
+
+def _snapshot_geo_globals(radar):
+    """给 webapp.app 的地理编码全局拍一张快照, 返回还原函数。"""
+    saved = {name: getattr(radar, name) for name in _GEO_GLOBALS}
+    saved_neg = dict(radar._geo_neg)            # 这两个是原地改的 dict, 要拷贝内容
+    saved_json = dict(radar._geojson_cache)
+    had_env = "RADAR_GEO" in os.environ
+    env_val = os.environ.get("RADAR_GEO")
+
+    def _restore():
+        radar._geo_neg.clear()
+        radar._geo_neg.update(saved_neg)
+        radar._geojson_cache.clear()
+        radar._geojson_cache.update(saved_json)
+        for name in _GEO_GLOBALS:
+            setattr(radar, name, saved[name])
+        if had_env:
+            os.environ["RADAR_GEO"] = env_val
+        else:
+            os.environ.pop("RADAR_GEO", None)
+    return _restore
 
 
 class _OpenpyxlBlocker:
@@ -1352,7 +1386,13 @@ class PushScopeLockTests(unittest.TestCase):
             f.write("[2026-10-20 07:30:00] run_scan mode=policy date=2026-10-20 "
                     "tz=Asia/Shanghai scope=none src=显式参数 start\n")
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        # 桩掉外部命令(密封性, 2026-12-12): diagnose_push 会真起子进程执行
+        # `git ls-remote origin`(联网访问 git 远端, 超时 10 秒)、`crontab -l`、
+        # `hermes send --list`。不桩的话, 在真实仓库目录里跑测试每次都要等网络 ——
+        # 同一套用例在仓库外约 27 秒跑完, 在仓库内 50~150 秒不等。本类断言的是日志
+        # 分析结论, 与外部命令的结果无关。
+        with mock.patch.object(diagnose_push, "_run", return_value=(None, "not found")), \
+                redirect_stdout(buf):
             rc = diagnose_push.main(["--date", "2026-10-20", "--log", log,
                                       "--log-tail", "50"])
         out = buf.getvalue()
@@ -1369,6 +1409,7 @@ class PushScopeLockTests(unittest.TestCase):
                     "scope=broadcast src=显式参数 start\n")
         buf = io.StringIO()
         with mock.patch.object(diagnose_push, "LOG_DIR", log_dir), \
+                mock.patch.object(diagnose_push, "_run", return_value=(None, "not found")), \
                 redirect_stdout(buf):
             diagnose_push.main(["--date", "2026-10-20", "--log-tail", "50"])
         out = buf.getvalue()
@@ -1384,7 +1425,9 @@ class PushScopeLockTests(unittest.TestCase):
             f.write("[2026-10-20 07:30:00] run_scan mode=policy date=2026-10-20 "
                     "tz=Asia/Shanghai start\n")
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        # 同上: 桩掉外部命令
+        with mock.patch.object(diagnose_push, "_run", return_value=(None, "not found")), \
+                redirect_stdout(buf):
             diagnose_push.main(["--date", "2026-10-20", "--log", log, "--log-tail", "50"])
         out = buf.getvalue()
         self.assertNotIn("旧版 run_scan.sh", out)
@@ -1398,6 +1441,7 @@ class PushScopeLockTests(unittest.TestCase):
             f.write("[2026-10-20 07:30:00] run_scan mode=policy date=2026-10-20 start\n")
         buf = io.StringIO()
         with mock.patch.object(diagnose_push, "_current_run_scan_has_scope", return_value=False), \
+                mock.patch.object(diagnose_push, "_run", return_value=(None, "not found")), \
                 redirect_stdout(buf):
             rc = diagnose_push.main(["--date", "2026-10-20", "--log", log, "--log-tail", "50"])
         out = buf.getvalue()
@@ -1414,7 +1458,9 @@ class PushScopeLockTests(unittest.TestCase):
             f.write("[2026-10-22 08:49:08] run_scan mode=policy date=2026-10-22 "
                     "tz=Asia/Shanghai scope=none src=未声明(非定时任务上下文) start\n")
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        # 同上: 桩掉外部命令
+        with mock.patch.object(diagnose_push, "_run", return_value=(None, "not found")), \
+                redirect_stdout(buf):
             diagnose_push.main(["--date", "2026-10-22", "--log", log, "--log-tail", "50"])
         out = buf.getvalue()
         self.assertIn("不扩散是正确的行为", out)
@@ -1428,7 +1474,9 @@ class PushScopeLockTests(unittest.TestCase):
             f.write("[2026-10-22 07:30:01] run_scan mode=policy date=2026-10-22 "
                     "tz=Asia/Shanghai scope=none src=显式参数 start\n")
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        # 同上: 桩掉外部命令
+        with mock.patch.object(diagnose_push, "_run", return_value=(None, "not found")), \
+                redirect_stdout(buf):
             rc = diagnose_push.main(["--date", "2026-10-22", "--log", log, "--log-tail", "50"])
         out = buf.getvalue()
         self.assertIn("cron 识别失败", out)
@@ -4637,6 +4685,28 @@ class FetchEpingTests(unittest.TestCase):
         self.assertEqual(fetch_eping._selftest(), 0,
                          "fetch_eping --selftest 必须全绿(成员匹配/API 解析/档案合成)")
 
+    def test_sps_notifications_skip_the_keyword_prescreen(self):
+        """A1(2026-12-19): SPS 面免关键词预筛; TBT 面与 area 缺失时保持旧行为。
+
+        全成员 30 天实测: 201 条 SPS 通报里 102 条被关键词预筛丢掉, 其中至少 9 条
+        是真检疫政策(萨尔瓦多《植物卫生条例》、菲律宾 BAI 备忘录通函推迟实施、
+        泰国 DLD 非洲猪瘟恢复程序…)。共同点: 标题是法规名/文号, 不含动作词。
+        """
+        import fetch_eping
+        from parse_eping import _is_action
+        sps_law = {"area": "SPS",
+                   "title": "Reglamento de Sanidad Vegetal (Plant Health Regulations)"}
+        self.assertFalse(_is_action(sps_law), "前提: 法规名标题不含动作词(旧版会丢)")
+        self.assertTrue(fetch_eping._passes_prescreen(sps_law), "SPS 通报按定义就是检疫措施")
+        tbt_form = dict(sps_law, area="TBT",
+                        title="Labelling of plant protection equipment and "
+                              "plant health certificate forms")
+        self.assertFalse(fetch_eping._is_tbt(tbt_form), "前提: 过了检疫白名单")
+        self.assertFalse(fetch_eping._passes_prescreen(tbt_form), "TBT 面照旧要动作词")
+        no_area = dict(sps_law)
+        no_area.pop("area")
+        self.assertFalse(fetch_eping._passes_prescreen(no_area), "area 缺失不整面放开(fail-open 交给 _is_action)")
+
     def test_requires_key(self):
         # 无 key 时必须明确报错退出 2(fail-visible), 不得静默空跑
         #
@@ -4860,6 +4930,30 @@ class DeadSourcesTests(unittest.TestCase):
         rc2, out2 = self._report(os.path.join(root, "raw"), focus_day="2026-10-30")
         self.assertEqual(rc2, 0)
         self.assertIn("四、2026-10-30 明细", out2)
+
+    def test_consecutive_dead_counts_back_from_latest_day(self):
+        """「连死」必须从**最近一天**往回数(2026-12-19 修)。
+
+        原实现顺着数(从最早一天起): 中途活过一天的源, 连死数被清成 0; 而
+        「死了两天、活一天、又死」的源显示连死 2 —— 与"当前连死多久"正好相反
+        (au-agriculture 2026-10-30 ~ 12-19 就是这种形态)。
+        """
+        root = tempfile.mkdtemp(prefix="radar-ds-streak-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        det = {"source_id": "d-src", "probe_code": 0, "probe_note": "curl-exit-6",
+               "cause": "D-源已失效"}
+        for day, dead in (("2026-12-10", True), ("2026-12-11", True),
+                          ("2026-12-12", False), ("2026-12-13", True)):
+            day_dir = os.path.join(root, "raw", day)
+            os.makedirs(day_dir)
+            with open(os.path.join(day_dir, "fetch-status.json"), "w", encoding="utf-8") as f:
+                json.dump({"date": day, "sources_dead_detail": [det] if dead else [],
+                           "per_source": [] if dead else [
+                               {"source_id": "d-src", "status": "ok", "archives": 0}]}, f)
+        rc, out = self._report(os.path.join(root, "raw"), days=10)
+        self.assertEqual(rc, 0)
+        # 死天 3; 连死 1(12-12 活过一天, 从最近一天往回只连着 12-13 这一天)
+        self.assertRegex(out, r"d-src\s+3\s+1\s+D-源已失效")
 
 
 class FoodScopeTests(unittest.TestCase):
@@ -5221,28 +5315,32 @@ class ExtractionChannelTests(unittest.TestCase):
         原样重问只会再截断一次(白烧一次调用还可能整份报废)。
         """
         import extract_records as er
-        raw_dir = os.path.join(TMP, "raw", "2026-11-18")
-        os.makedirs(raw_dir, exist_ok=True)
-        with open(os.path.join(raw_dir, "01-y.meta.json"), "w", encoding="utf-8") as f:
-            json.dump({"title": "乙", "url": "https://official.example/b"}, f)
-        with open(os.path.join(raw_dir, "01-y.txt"), "w", encoding="utf-8") as f:
-            f.write("原文内容 乙政策 2026-11-18")
-        seen = []
-
-        def fake_call(prompt, max_tokens=None):
-            seen.append(max_tokens)
-            if len(seen) == 1:
-                return 0, "record_type=policy\ntitle_cn=甲"   # 缺 url/quote → 不合规
-            return 0, "record_type=policy\ntitle_cn=乙\n" \
-                      "source_url=https://official.example/b\nsource_quote=乙政策原文摘录\n" \
-                      "country_cn=甲国\ncountry_en=Alfa\npolicy_domain=plant\n" \
-                      "action_type=收紧\nevent_date=2026-11-18\nsummary_cn=乙政策摘要\n" \
-                      "source_tier=1\nsource_name=官方\nimpact_type=约束\n" \
-                      "china_relevance=暂无明显关联\ndim_trade=1\ndim_biosecurity=1\n" \
-                      "dim_response=1\ndim_alignment=1\nimpact_rationale=理由\n"
+        # 独立数据根(2026-12-12 测试密封): 原先与同类另两个用例共用 TMP/raw/2026-11-18
+        # 并各自 rmtree —— 而夹具写在 try 之前, 中途抛错就把目录留给下一个用例
+        # (extract() 会往里写 extract-usage.json, 下一个用例的台账累加断言随即失真)。
+        root = tempfile.mkdtemp(prefix="exch-retry-")
+        raw_dir = os.path.join(root, "raw", "2026-11-18")
         try:
+            os.makedirs(raw_dir, exist_ok=True)
+            with open(os.path.join(raw_dir, "01-y.meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"title": "乙", "url": "https://official.example/b"}, f)
+            with open(os.path.join(raw_dir, "01-y.txt"), "w", encoding="utf-8") as f:
+                f.write("原文内容 乙政策 2026-11-18")
+            seen = []
+
+            def fake_call(prompt, max_tokens=None):
+                seen.append(max_tokens)
+                if len(seen) == 1:
+                    return 0, "record_type=policy\ntitle_cn=甲"   # 缺 url/quote → 不合规
+                return 0, "record_type=policy\ntitle_cn=乙\n" \
+                          "source_url=https://official.example/b\nsource_quote=乙政策原文摘录\n" \
+                          "country_cn=甲国\ncountry_en=Alfa\npolicy_domain=plant\n" \
+                          "action_type=收紧\nevent_date=2026-11-18\nsummary_cn=乙政策摘要\n" \
+                          "source_tier=1\nsource_name=官方\nimpact_type=约束\n" \
+                          "china_relevance=暂无明显关联\ndim_trade=1\ndim_biosecurity=1\n" \
+                          "dim_response=1\ndim_alignment=1\nimpact_rationale=理由\n"
             with mock.patch.object(er, "call_model", side_effect=fake_call), \
-                    mock.patch.object(er, "DATA_DIR", TMP):
+                    mock.patch.object(er, "DATA_DIR", root):
                 n_ok, n_fail = er.extract("2026-11-18")
             self.assertEqual((n_ok, n_fail), (1, 0))
             self.assertEqual(len(seen), 2)
@@ -5250,7 +5348,7 @@ class ExtractionChannelTests(unittest.TestCase):
             self.assertEqual(seen[1], er.EXTRACT_MAX_TOKENS * 2,
                              "重试必须加预算")
         finally:
-            shutil.rmtree(raw_dir, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_max_tokens_leaves_room_for_thinking(self):
         """该端点把思考 token 也算进输出预算(实测 thinking≈800~1100), max_tokens 太小会截断。
@@ -5264,9 +5362,11 @@ class ExtractionChannelTests(unittest.TestCase):
     def test_usage_ledger_accumulates(self):
         """抽取用量台账: 跨跑批累加(直连不写 state.db, 预算闸门靠它)。"""
         er = self._er()
-        raw_dir = os.path.join(TMP, "raw", "2026-11-18")
-        os.makedirs(raw_dir, exist_ok=True)
+        # 独立数据根(同 test_retry_raises_token_budget 的说明): 台账累加断言对残留文件敏感
+        root = tempfile.mkdtemp(prefix="exch-usage-")
+        raw_dir = os.path.join(root, "raw", "2026-11-18")
         try:
+            os.makedirs(raw_dir, exist_ok=True)
             row = er._write_usage(raw_dir, "2026-11-18", "api", "MiniMax-M3.1-Flash",
                                   {"calls": 64, "input_tokens": 90000, "output_tokens": 66000},
                                   [6.0, 7.0, 8.0, 9.0])
@@ -5279,23 +5379,25 @@ class ExtractionChannelTests(unittest.TestCase):
             self.assertEqual(row2["calls"], 65)
             self.assertEqual(row2["input_tokens"], 90100)
         finally:
-            shutil.rmtree(raw_dir, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_budget_reads_extraction_ledger(self):
         """预算侧必须能把抽取台账并进当日合计(否则闸门对 95% 的用量失明)。"""
         import token_budget
-        raw_dir = os.path.join(TMP, "raw", "2026-11-18")
-        os.makedirs(raw_dir, exist_ok=True)
+        # 独立数据根(同 test_retry_raises_token_budget 的说明)
+        root = tempfile.mkdtemp(prefix="exch-budget-")
+        raw_dir = os.path.join(root, "raw", "2026-11-18")
         try:
+            os.makedirs(raw_dir, exist_ok=True)
             with open(os.path.join(raw_dir, "extract-usage.json"), "w", encoding="utf-8") as f:
                 json.dump({"calls": 7, "input_tokens": 1000, "output_tokens": 500,
                            "backend": "api", "model": "MiniMax-M3.1-Flash"}, f)
-            with mock.patch.object(token_budget, "DATA_DIR", TMP):
+            with mock.patch.object(token_budget, "DATA_DIR", root):
                 in_t, out_t, n, backend, model = token_budget._extract_usage("2026-11-18")
             self.assertEqual((n, in_t, out_t), (7, 1000, 500))
             self.assertEqual(backend, "api")
         finally:
-            shutil.rmtree(raw_dir, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_scope_refresh_requires_report(self):
         """锁刷新只在当日日报已生成时允许(残锁防线不拆)。"""
@@ -5678,6 +5780,611 @@ class ExtractionChannelTests(unittest.TestCase):
             text = f.read()
         self.assertIn("extract-skip.json", text)
         self.assertIn("ledger_skip", text)
+
+
+class RejectMemoryTests(unittest.TestCase):
+    """跨天"已拒记忆"(E1, 2026-12-19)。
+
+    为什么需要: ePing 骨干回看 7 天窗口, 同一份通报逐日重存档; 被判非政策的通报
+    第二天又原样送进 LLM 再判一次 —— 近 30 天 505 次拒收判定里 172 次(34%)是
+    已拒过的同一文档。
+
+    为什么阈值是 2 不是 1(上线前在生产库上实证): 哈萨克斯坦解除美国两州禽类及
+    禽产品进口限制(G/SPS/N/KAZ/160/Add.1)。两天存档正文**逐字节相同**, 12-11 那次
+    模型输出只落到「饲料添加剂」上, 被 scope_guard 判成食安拒收; 12-12 重判带出
+    检疫信号, 入库成一条真政策。「拒过一次就跳过」会把它永久压掉 —— 且此后条件
+    请求 304、存档不再重抓, 连 N 天后重判的机会都没有。所以每份文档保留**一次
+    独立的第二次判定**, 两个不同日子都判非政策才不再送。
+    """
+
+    WTO = ("https://docs.wto.org/imrd/directdoc.asp?"
+           "DDFDocuments/T/G/SPS/NKAZ160A1.docx")
+
+    def setUp(self):
+        import extract_records as er
+        self.er = er
+        self.root = tempfile.mkdtemp(prefix="radar-rejmem-")
+        self._old = er.DATA_DIR
+        er.DATA_DIR = self.root
+
+    def tearDown(self):
+        self.er.DATA_DIR = self._old
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _archive(self, day, url, name="01-a"):
+        d = os.path.join(self.root, "raw", day)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name + ".meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"title": "通报", "url": url}, f, ensure_ascii=False)
+        with open(os.path.join(d, name + ".txt"), "w", encoding="utf-8") as f:
+            f.write("Letter of the Committee for Veterinary Control on lifting previously "
+                    "imposed temporary restrictions on the import and transit of poultry")
+
+    def _reject(self, day, url, reason="模型判定非政策内容(会议)"):
+        d = os.path.join(self.root, "raw", day)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "rejected-policy.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"url": url, "title": "x", "reason": reason, "source": {}},
+                               ensure_ascii=False) + "\n")
+
+    def _rec(self, url):
+        return ("record_type=policy\n"
+                "title_cn=哈萨克斯坦关于解除美国两州禽类及禽产品临时进口限制的函\n"
+                "source_url=%s\n"
+                "source_quote=on lifting previously imposed temporary restrictions on the import\n"
+                "country_cn=哈萨克斯坦\ncountry_en=Kazakhstan\n"
+                "policy_domain=animal\naction_type=放松\nevent_date=2026-12-11\n"
+                "summary_cn=解除临时进口限制\nsource_tier=1\nsource_name=WTO\n"
+                "impact_type=机会\nchina_relevance=暂无明显关联\ndim_trade=2\n"
+                "dim_biosecurity=1\ndim_response=1\ndim_alignment=1\n"
+                "impact_rationale=理由\n" % url)
+
+    def _skip_state(self, day):
+        with open(os.path.join(self.root, "raw", day, "extract-skip.json"),
+                  encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_memory_needs_two_distinct_days(self):
+        er = self.er
+        self.assertEqual(er.EXTRACT_REJECT_MEMORY_HITS, 2,
+                         "默认阈值必须是 2 —— 拒过一次就跳过会压掉靠重判救回的真政策")
+        self._reject("2026-12-10", self.WTO)
+        self._reject("2026-12-10", self.WTO)     # 同日两行(补抽会双写)= 同一次判定
+        self.assertEqual(er.recent_rejected_keys("2026-12-12"), set(),
+                         "只在一个日子被拒 → 不进记忆(留第二次判定)")
+        self._reject("2026-12-11", self.WTO)
+        self.assertEqual(er.recent_rejected_keys("2026-12-12"), {er._doc_key(self.WTO)})
+        self.assertEqual(er.recent_rejected_keys("2026-12-20"), set(), "7 天窗口外不再记")
+        with mock.patch.object(er, "EXTRACT_REJECT_MEMORY_DAYS", 0):
+            self.assertEqual(er.recent_rejected_keys("2026-12-12"), set(), "0 = 关闭")
+        self.assertEqual(er.recent_rejected_keys("2026-12-12", min_hits=1),
+                         {er._doc_key(self.WTO)})
+
+    def _run_day(self, day, fake_call, fake_screen):
+        er = self.er
+        with mock.patch.object(er, "call_model", side_effect=fake_call), \
+             mock.patch.object(er, "screen_non_policy", side_effect=fake_screen), \
+             mock.patch.object(er, "ledger_doc_keys", return_value=set()):
+            return er.extract(day, log=lambda *_a, **_k: None)
+
+    def test_second_judgment_rescues_a_wrongly_rejected_policy(self):
+        """哈萨克斯坦 Add.1 的形状: 同一正文两次输出不同, 第二次判定把它救回来。"""
+        er = self.er
+        calls = []
+        verdict = {"reject": True}
+
+        def fake_call(prompt, max_tokens=None):
+            calls.append(prompt)
+            return 0, self._rec(self.WTO)
+
+        def fake_screen(rec):
+            if verdict["reject"]:
+                return True, "食品安全类非检疫口径(强信号:饲料添加剂, 无检疫主线信号)"
+            return False, ""
+
+        self._archive("2026-12-11", self.WTO)
+        self.assertEqual(self._run_day("2026-12-11", fake_call, fake_screen), (0, 0))
+        self.assertEqual(len(calls), 1)
+
+        self._archive("2026-12-12", self.WTO)       # 同一通报次日重存档
+        verdict["reject"] = False
+        self.assertEqual(self._run_day("2026-12-12", fake_call, fake_screen), (1, 0),
+                         "第一次被误拒的文档, 第二天必须照常送模型(第二次判定)")
+        self.assertEqual(len(calls), 2)
+
+    def test_threshold_one_would_have_lost_that_policy(self):
+        """对照: 阈值调成 1, 同一份真政策在第二天就被压掉(所以默认不能是 1)。"""
+        er = self.er
+        calls = []
+
+        def fake_call(prompt, max_tokens=None):
+            calls.append(prompt)
+            return 0, self._rec(self.WTO)
+
+        self._archive("2026-12-11", self.WTO)
+        self._run_day("2026-12-11", fake_call, lambda rec: (True, "食品安全"))
+        self._archive("2026-12-12", self.WTO)
+        with mock.patch.object(er, "EXTRACT_REJECT_MEMORY_HITS", 1):
+            n_ok, n_fail = self._run_day("2026-12-12", fake_call, lambda rec: (False, ""))
+        self.assertEqual((n_ok, n_fail, len(calls)), (0, 0, 1))
+
+    def test_third_judgment_is_skipped_after_two_rejections(self):
+        er = self.er
+        calls = []
+
+        def fake_call(prompt, max_tokens=None):
+            calls.append(prompt)
+            return 0, self._rec(self.WTO)
+
+        reject = lambda rec: (True, "模型判定非政策内容(会议)")
+        for day in ("2026-12-11", "2026-12-12", "2026-12-13"):
+            self._archive(day, self.WTO)
+            self._run_day(day, fake_call, reject)
+        self.assertEqual(len(calls), 2, "12-11、12-12 各判一次; 12-13 不再送模型")
+        st = self._skip_state("2026-12-13")
+        self.assertEqual((st["recent_reject"], st["rejected"], st["pending"]), (1, 0, 0))
+        with open(os.path.join(self.root, "raw", "2026-12-13", "search-log.md"),
+                  encoding="utf-8") as f:
+            self.assertIn("| 抽取 | 近期已拒 | %s |" % self.WTO, f.read(), "跳过必须留痕")
+
+    def test_skip_state_accounts_every_archive(self):
+        """当日去向账: 每份存档恰好落进一类, 终检据此判安静日。"""
+        er = self.er
+        day = "2026-12-13"
+        in_ledger = "https://members.wto.org/crnattachments/2026/SPS/NIC/26_06116_00_s.pdf"
+        today_rej = "https://official.example/today-reject"
+        ok = "https://official.example/today-ok"
+        failing = "https://official.example/today-fail"
+        self._reject("2026-12-11", self.WTO)
+        self._reject("2026-12-12", self.WTO)
+        for i, u in enumerate((in_ledger, self.WTO, today_rej, ok, failing)):
+            self._archive(day, u, name="0%d-a" % i)
+
+        def fake_call(prompt, max_tokens=None):
+            if failing in prompt:
+                return 1, "调用失败 boom"
+            return 0, self._rec(today_rej if today_rej in prompt else ok)
+
+        def fake_screen(rec):
+            return (True, "会议") if (rec.get("source") or {}).get("url") == today_rej else (False, "")
+
+        with mock.patch.object(er, "call_model", side_effect=fake_call), \
+             mock.patch.object(er, "screen_non_policy", side_effect=fake_screen), \
+             mock.patch.object(er, "ledger_doc_keys",
+                               return_value={er._doc_key(in_ledger)}):
+            n_ok, n_fail = er.extract(day, log=lambda *_a, **_k: None)
+        st = self._skip_state(day)
+        self.assertEqual((st["ledger_skip"], st["recent_reject"], st["rejected"],
+                          st["extracted"], st["pending"]), (1, 1, 1, 1, 1))
+        self.assertEqual((n_ok, n_fail), (1, 1))
+        self.assertEqual(st["failed"], 1)
+
+    def test_carry_skips_documents_rejected_on_two_days(self):
+        er = self.er
+        lost = "https://official.example/lost"
+        self._archive("2026-12-10", lost)            # 当天抽失败 → 补抽候选
+        self._reject("2026-12-11", lost)             # 重存档那天被判非政策(第一次)
+        rk = er.recent_rejected_keys("2026-12-13")
+        pend = er.pending_carry("2026-12-13", days=5, skip_keys=set(), reject_keys=rk)
+        self.assertEqual([p[3] for p in pend], [lost], "只拒过一个日子 → 仍补(第二次判定)")
+
+        self._reject("2026-12-12", lost)             # 第二天重存档又判非政策
+        rk = er.recent_rejected_keys("2026-12-13")
+        self.assertEqual(er.pending_carry("2026-12-13", days=5, skip_keys=set(), reject_keys=rk), [])
+        calls = []
+        with mock.patch.object(er, "call_model", side_effect=lambda p, max_tokens=None: calls.append(p)), \
+             mock.patch.object(er, "ledger_doc_keys", return_value=set()):
+            self.assertEqual(er.run_carry("2026-12-13", log=lambda *_a, **_k: None), (0, 0))
+        self.assertEqual(calls, [], "两个日子都判非政策的文档不得再补抽")
+
+
+class ExtractQuotaErrorTests(unittest.TestCase):
+    """额度中断识别(E2, 2026-12-19)。
+
+    12-03 生产实测: 套餐打满后按量余额也不足, 端点回 `HTTP 402: {... "type":
+    "insufficient_balance_error" ...}` —— 不在词表里 → 不当额度中断 → 每份都原样
+    重试一次再失败, 一轮 64 份烧了 91 次调用。余额不足与套餐耗尽是同一类事。
+    """
+
+    def test_402_balance_is_recognized_as_quota(self):
+        import extract_records as er
+        out = 'HTTP 402: {"base_resp":{"status_code":1008},"type":"insufficient_balance_error"}'
+        self.assertTrue(er._is_quota_error(out))
+        self.assertEqual(er._quota_label(out), "账户余额不足(402)")
+        self.assertTrue(er._is_quota_error("HTTP 429: 当前已达到 Token Plan 用量上限"))
+        self.assertEqual(er._quota_label("HTTP 429: 当前已达到 Token Plan 用量上限"),
+                         "Token Plan 耗尽(429)")
+        self.assertFalse(er._is_quota_error("输出不合规格: 缺 title_cn"))
+        self.assertEqual(er._quota_label("输出不合规格"), "Token Plan 耗尽(429)")
+
+    def test_402_does_not_burn_retries(self):
+        import extract_records as er
+        root = tempfile.mkdtemp(prefix="radar-402-")
+        raw_dir = os.path.join(root, "raw", "2026-12-03")
+        try:
+            os.makedirs(raw_dir)
+            with open(os.path.join(raw_dir, "01-x.meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"title": "甲", "url": "https://official.example/a"}, f)
+            with open(os.path.join(raw_dir, "01-x.txt"), "w", encoding="utf-8") as f:
+                f.write("原文内容 甲政策 2026-12-03")
+            calls = []
+
+            def fake_call(prompt, max_tokens=None):
+                calls.append(prompt)
+                return 1, 'HTTP 402: {"type":"insufficient_balance_error","message":"余额不足"}'
+
+            with mock.patch.object(er, "call_model", side_effect=fake_call), \
+                 mock.patch.object(er, "DATA_DIR", root):
+                n_ok, n_fail = er.extract("2026-12-03", log=lambda *_a, **_k: None)
+            self.assertEqual((n_ok, n_fail), (0, 1))
+            self.assertEqual(len(calls), 1, "余额不足不得原样重试(白烧一次调用)")
+            with open(os.path.join(raw_dir, "search-log.md"), encoding="utf-8") as f:
+                self.assertIn("账户余额不足(402)", f.read())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class DocKeyIdentityTests(unittest.TestCase):
+    """文档键的查询串身份(E4, 2026-12-19)。
+
+    旧版对非 WTO 链接一律整段去掉查询串, 于是 `/noticias?id=1` 与 `?id=2`、BICON 的
+    `?elementPk=A` 与 `?elementPk=B` 互相同键 —— 台账里进过一条, 其余全部被判
+    「已在台账」永不再抽(12-19 在生产库实证: 484 个 URL 里 3 个这样的键, 其中一个
+    正是 BICON 的进境条件变更通知)。
+    """
+
+    def test_identity_query_is_kept(self):
+        import extract_records as er
+        self.assertNotEqual(er._doc_key("https://www.gub.uy/mgap/noticias?id=1"),
+                            er._doc_key("https://www.gub.uy/mgap/noticias?id=2"))
+        bicon = "https://bicon.economic.gateway.nt.gov.au/BiconApp/ProcessImportCase.aspx?elementPk="
+        self.assertNotEqual(er._doc_key(bicon + "A1"), er._doc_key(bicon + "A2"))
+
+    def test_cosmetic_params_are_normalized(self):
+        import extract_records as er
+        k = "https://www.gov.kz/org/moa/press/news/details/1334301"
+        self.assertEqual(er._doc_key(k + "?lang=kk"), er._doc_key(k + "?lang=ru"))
+        self.assertEqual(er._doc_key(k), er._doc_key(k + "?lang=en#top"))
+        self.assertEqual(er._doc_key(k + "/"), er._doc_key(k))
+        self.assertEqual(er._doc_key("https://x.example/a?utm_source=n1&id=7"),
+                         er._doc_key("https://x.example/a?id=7&utm_source=n2"),
+                         "装饰参数不承载文档身份, 参数顺序无关")
+        # 查询串全是装饰参数 → 与不带查询串同键
+        self.assertEqual(er._doc_key(k + "?lang=kk&utm_source=x"), er._doc_key(k))
+
+
+class TitleScreenTests(unittest.TestCase):
+    """标题级确定性预筛(A3, 2026-12-19)。
+
+    取向: 命中「非政策信号」且**不命中**「政策信号」才判非政策。政策信号表刻意写
+    得很宽 —— 误杀是静默丢政策, 放过只是多一次调用。词表在生产数据上回测过
+    (同窗口入库的 65 条零误杀), 下面钉几条真实入库标题防回归。
+    """
+
+    def _ts(self):
+        import title_screen
+        return title_screen
+
+    def test_obvious_non_policy_is_junk(self):
+        ts = self._ts()
+        for title in ("III Jornada Nacional de Sanidad Vegetal",
+                      "Taller de capacitacion en inocuidad alimentaria",
+                      "Reunion del Consejo Directivo",
+                      "Statistical release: agricultural prices",
+                      "WTO/TBT 委员会第 95 次会议",
+                      "農林水産省 週間会議日程"):
+            self.assertTrue(ts.title_is_junk(title)[0], "应判非政策: %s" % title)
+
+    def test_policy_signal_vetoes_junk(self):
+        ts = self._ts()
+        for title in ("Reunion sobre la prohibicion de importacion de aves",
+                      "Jornada sobre los nuevos requisitos fitosanitarios de importacion",
+                      "Workshop on quarantine requirements for wood packaging",
+                      "Simposio: se suspende la importacion de porcinos"):
+            junk, hit, veto = ts.title_is_junk(title)
+            self.assertFalse(junk, "带政策信号的一律放行: %s" % title)
+            self.assertTrue(hit, "应命中非政策信号(说明确实是被政策信号救下的): %s" % title)
+            self.assertTrue(veto, "应被政策信号否决: %s" % title)
+
+    def test_neutral_and_empty_titles_pass(self):
+        ts = self._ts()
+        for title in ("Nueva resolucion sobre requisitos de importacion",
+                      "Comunicado sobre condiciones de importacion", "(无标题)", "", None):
+            self.assertEqual(ts.title_is_junk(title)[0], False)
+
+    def test_switch_off(self):
+        ts = self._ts()
+        with mock.patch.object(ts, "TITLE_SCREEN_ON", False):
+            self.assertFalse(ts.title_is_junk("Jornada de capacitacion")[0])
+
+    def test_real_archived_titles_are_never_dropped(self):
+        """生产回测样本(2026-11-13 ~ 12-19 入库的真实标题, 各语种各取几条)。"""
+        ts = self._ts()
+        for title in (
+                "APHIS Extends Comment Period for Revised Chronic Wasting Disease Herd "
+                "Certification Program Standards 11/10/26",
+                "<p>Resolución 272-2026-IPSA, Establecimiento de Requisitos Fitosanitarios "
+                "para la Importación de&nbsp;planta e",
+                "16 de noviembre de 2026 SENASA simplifica y moderniza los controles "
+                "fitosanitarios de exportacion de productos",
+                "<p>Add of prohibited host related with <i>Radopholus similis</i></p>",
+                "Commission Implementing Decision (EU) 2026/2612 of 19 November 2026 amending "
+                "Implementing Decision (EU) 2024/3",
+                "宮崎県における高病原性鳥インフルエンザの疑似患畜の確認（国内7例目）及び"
+                "「農林水産省鳥インフルエンザ防疫対策本部」の持ち回り開催について"):
+            junk, _hit, veto = ts.title_is_junk(title)
+            self.assertFalse(junk, "入库过的真政策不得被标题预筛挡掉: %s" % title)
+
+
+class BackboneHealthTests(unittest.TestCase):
+    """骨干源健康台账(E5, 2026-12-19, 闭环 known-issues M54)。
+
+    ePing / EUR-Lex 是 fail-open 的骨干增强: 失败只打一行 WARN。M53 那种每轮必挂的
+    故障在生产连跑 7 天没人发现。台账按天登记成败, 连续失败 ≥2 轮必须可见。
+    """
+
+    def setUp(self):
+        import backbone_health
+        self.bh = backbone_health
+        self.tmp = tempfile.mkdtemp(prefix="radar-bb-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _status(self, day, **sources):
+        """写一天的 backbone-status.json: eping="ok"/"fail"/"skipped"。"""
+        d = os.path.join(self.tmp, "raw", day)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "backbone-status.json"), "w", encoding="utf-8") as f:
+            json.dump(dict({"date": day}, **{
+                k: {"status": v, "rc": 0 if v == "ok" else 1, "recorded_at": "x"}
+                for k, v in sources.items()}), f)
+
+    def _check(self, day, **kw):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            healthy = self.bh.check(day, data_dir=self.tmp, **kw)
+        return healthy, buf.getvalue()
+
+    def test_record_maps_rc_to_status(self):
+        bh = self.bh
+        self.assertEqual(bh.record("2026-12-19", "eping", 0, data_dir=self.tmp)["status"], "ok")
+        self.assertEqual(bh.record("2026-12-19", "eurlex", 1, data_dir=self.tmp)["status"], "fail")
+        self.assertEqual(bh.record("2026-12-19", "eping", "skipped",
+                                   data_dir=self.tmp)["status"], "skipped")
+        with open(os.path.join(self.tmp, "raw", "2026-12-19", "backbone-status.json"),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(sorted(k for k in data if k != "date"), ["eping", "eurlex"],
+                         "两个骨干各自覆盖, 互不冲掉")
+        with self.assertRaises(ValueError):
+            bh.record("2026-12-19", "nobody", 0, data_dir=self.tmp)
+
+    def test_two_consecutive_failures_are_flagged(self):
+        self._status("2026-12-18", eurlex="fail")
+        self._status("2026-12-19", eurlex="fail")
+        healthy, out = self._check("2026-12-19")
+        self.assertFalse(healthy, "连续两轮失败必须判不健康")
+        self.assertIn("EUR-Lex(CELLAR)", out)
+        self.assertIn("连续失败 2", out)
+
+    def test_single_failure_or_recovery_is_not_flagged(self):
+        self._status("2026-12-18", eping="fail")
+        self._status("2026-12-19", eping="ok")
+        healthy, out = self._check("2026-12-19")
+        self.assertTrue(healthy, "失败后恢复 → 连续计数中断, 不报警")
+        self.assertIn("ePing(WTO API)", out)
+        # 只有一天失败(单日抖动)也不报
+        shutil.rmtree(self.tmp)
+        os.makedirs(self.tmp)
+        self._status("2026-12-19", eping="fail")
+        self.assertTrue(self._check("2026-12-19")[0])
+
+    def test_missing_today_record_keeps_counting_back(self):
+        """当天还没登记(取数被跳过)不中断计数: 前两天都挂照样报。"""
+        self._status("2026-12-17", eping="fail")
+        self._status("2026-12-18", eping="fail")
+        self.assertFalse(self._check("2026-12-19")[0])
+
+    def test_fresh_deployment_without_records_is_healthy(self):
+        """新部署首日没有任何记录 → 不外推、不误报。"""
+        healthy, out = self._check("2026-12-19")
+        self.assertTrue(healthy)
+        self.assertIn("骨干源台账", out)
+
+    def test_skipped_breaks_the_streak(self):
+        self._status("2026-12-17", eurlex="fail")
+        self._status("2026-12-18", eurlex="skipped")      # 未配置没跑: 既非成功也非失败
+        self._status("2026-12-19", eurlex="fail")
+        self.assertTrue(self._check("2026-12-19")[0], "中间隔着一个「未跑」, 不算连续失败")
+
+    def _fetch_status(self, day, dead_ids):
+        d = os.path.join(self.tmp, "raw", day)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "fetch-status.json"), "w", encoding="utf-8") as f:
+            json.dump({"date": day, "sources_dead_detail": [
+                {"source_id": s, "probe_code": 0, "probe_note": "curl-exit-6",
+                 "cause": "D-源已失效"} for s in dead_ids]}, f)
+
+    def test_long_dead_national_sources_are_listed(self):
+        for day in ("2026-12-17", "2026-12-18", "2026-12-19"):
+            self._fetch_status(day, ["au-agriculture"])
+        # flapped-src: 12-17 活着, 最近两天才死 → 连死 2, 不算长期
+        self._fetch_status("2026-12-18", ["au-agriculture", "flapped-src"])
+        self._fetch_status("2026-12-19", ["au-agriculture", "flapped-src"])
+        healthy, out = self._check("2026-12-19", days=3)
+        self.assertTrue(healthy, "国别源长期死亡只提示, 不判骨干失败")
+        self.assertIn("au-agriculture", out)
+        self.assertIn("长期死源", out, "连死满回看天数(3)的源要标出来")
+        self.assertIn("flapped-src", out)
+        self.assertIn("连死  2", out)
+
+    def test_cli_exit_codes(self):
+        import sys as _sys
+        bh = self.bh
+        self._status("2026-12-18", eping="fail")
+        self._status("2026-12-19", eping="fail")
+        script = os.path.join(REPO, "scripts", "backbone_health.py")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        p = subprocess.run([_sys.executable, "-X", "utf8", "-B", script, "--check",
+                            "--date", "2026-12-19", "--data-dir", self.tmp],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        self.assertEqual(p.returncode, 1, "连续失败达阈值 → 退出码 1(run_scan 终检据此标红)")
+        p = subprocess.run([_sys.executable, "-X", "utf8", "-B", script, "--record",
+                            "--date", "2026-12-20", "--source", "eping", "--rc", "0",
+                            "--data-dir", self.tmp],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(bh.status_of(self.tmp, "2026-12-20", "eping")["status"], "ok")
+
+
+class FetchEurlexFailureVisibilityTests(unittest.TestCase):
+    """EUR-Lex 的失败必须体现在退出码(E5, 2026-12-19, M53/M54)。
+
+    原实现: 空响应 / SOAP Fault 都静默返回空列表、退出码 0 —— 与「欧盟这 7 天没发
+    法规」完全等价; 存档崩溃也只是 `return n_arch`。骨干源台账按 rc 记账, 这些
+    路径不改成非零, 台账对 M53 那种每轮必挂的故障就是瞎的。
+    """
+
+    def test_discover_failure_vs_genuine_empty(self):
+        import fetch_eurlex as fe
+        creds = ("u", "p")
+        with self.assertRaises(fe.DiscoveryFailed):
+            fe.discover(creds, "2026-11-12", query=lambda *_a, **_k: "")
+        fault = "<env:Envelope><env:Body><env:Fault><env:Code/></env:Fault></env:Body></env:Envelope>"
+        with self.assertRaises(fe.DiscoveryFailed):
+            fe.discover(creds, "2026-11-12", query=lambda *_a, **_k: fault)
+        self.assertEqual(fe.discover(creds, "2026-11-12", query=lambda *_a, **_k:
+                                     "<searchResults><totalhits>0</totalhits></searchResults>"),
+                         (0, []), "确实 0 条不是失败")
+
+    def test_main_exit_codes(self):
+        import fetch_eurlex as fe
+        old_argv = sys.argv
+        try:
+            # 未配置凭据: 退出码 3(不是成功, 也不是失败)
+            with mock.patch.object(fe, "_load_ws_creds", return_value=("", "")):
+                sys.argv = ["fetch_eurlex.py", "--archive", "--date", "2026-12-19"]
+                self.assertEqual(fe.main(), 3)
+            # 发现层失败: 退出码 1
+            with mock.patch.object(fe, "_load_ws_creds", return_value=("u", "p")), \
+                 mock.patch.object(fe, "discover", side_effect=fe.DiscoveryFailed("boom")), \
+                 redirect_stdout(io.StringIO()):
+                sys.argv = ["fetch_eurlex.py", "--archive", "--date", "2026-12-19"]
+                self.assertEqual(fe.main(), 1)
+            # 确实 0 条: 退出码 0
+            with mock.patch.object(fe, "_load_ws_creds", return_value=("u", "p")), \
+                 mock.patch.object(fe, "discover", return_value=(0, [])), \
+                 redirect_stdout(io.StringIO()):
+                sys.argv = ["fetch_eurlex.py", "--archive", "--date", "2026-12-19"]
+                self.assertEqual(fe.main(), 0)
+        finally:
+            sys.argv = old_argv
+
+    def test_selftest_contract(self):
+        import fetch_eurlex as fe
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(fe._selftest(), 0)
+
+
+class RunScanSettledDayTests(unittest.TestCase):
+    """run_scan 终检的「安静日」口径(E3, 2026-12-19)与骨干源登记。
+
+    假失败的形状: 入库段 rc=2(有拒收但流程完成)被文末终检当成整轮失败 —— 近一个月
+    11 天, 日报其实 07:33 就推出去了, cron 却天天记失败、天天「撤销全量声明」,
+    真失败混在里面看不出来。另一半: 存档全被拒收的日子(12-06、12-14 的 25/29 条)
+    被判「取到了东西却没入库」。
+
+    这里的用例**真的执行**终检那一段 shell(从 run_scan.sh 里切出来喂给 bash),
+    而不只是断言文本里含某个词。
+    """
+
+    def _text(self):
+        with open(os.path.join(REPO, "scripts", "run_scan.sh"), encoding="utf-8") as f:
+            return f.read()
+
+    def _quiet_day_block(self, skip_state, raw_n, norm_ok):
+        """跑终检的安静日判定段, 返回 MISSING 是否为空(= 判安静日)。"""
+        text = self._text()
+        start = text.index('      SKIP_PARTS="$("$PY" -c ')
+        end_marker = ('MISSING="$MISSING 当日入库 0 条(本轮存档 ${RAW_N} 条, '
+                      '有定论的仅 ${SKIP_N} 条)"')
+        end = text.index(end_marker, start)
+        end = text.index("\n", end) + 1
+        block = text[start:end]
+        root = tempfile.mkdtemp(prefix="radar-settled-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        if skip_state is not None:
+            d = os.path.join(root, "raw", "2026-12-19")
+            os.makedirs(d)
+            with open(os.path.join(d, "extract-skip.json"), "w", encoding="utf-8") as f:
+                json.dump(skip_state, f)
+        # 切出来的段落在 `if [ "$NEW_N" -eq 0 ]` 的里面, 末尾要补上外层的 fi。
+        # 用例**真的执行**这一段: 断言的是行为, 不是文本里有没有某个词。
+        script = ("set -u\nPY='%s'\nDATA_DIR='%s'\nSCAN_DATE=2026-12-19\nRAW_N=%d\n"
+                  "NORM_OK=%d\nMISSING=''\n%s\nfi\necho \"RESULT=[$MISSING]\"\n"
+                  % (sys.executable, root, raw_n, norm_ok, block))
+        p = subprocess.run(["bash", "-c", script], capture_output=True)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out + p.stderr.decode("utf-8", "replace"))
+        self.assertIn("RESULT=[", out)
+        return out
+
+    def test_all_rejected_day_is_a_quiet_day(self):
+        out = self._quiet_day_block({"ledger_skip": 0, "recent_reject": 0, "rejected": 3,
+                                     "extracted": 0, "pending": 0}, raw_n=3, norm_ok=0)
+        self.assertIn("RESULT=[]", out, "全部被拒收 = 合法安静日, 不得记失败")
+        self.assertIn("判安静日", out)
+
+    def test_extracted_counts_only_when_normalize_ran(self):
+        state = {"ledger_skip": 0, "recent_reject": 0, "rejected": 1, "extracted": 2,
+                 "pending": 0}
+        out = self._quiet_day_block(state, raw_n=3, norm_ok=1)
+        self.assertIn("RESULT=[]", out,
+                      "抽取成功且入库段跑完(合并更新/入库闸门拒收)也不产生当日新增")
+        out = self._quiet_day_block(state, raw_n=3, norm_ok=0)
+        self.assertIn("当日入库 0 条", out)
+        self.assertIn("有定论的仅 1 条", out,
+                      "入库段没跑完时「已抽取」不算定论(10-22 假成功的形状)")
+
+    def test_pending_archives_fail_the_check(self):
+        out = self._quiet_day_block({"ledger_skip": 1, "recent_reject": 0, "rejected": 1,
+                                     "extracted": 0, "pending": 1}, raw_n=3, norm_ok=1)
+        self.assertIn("有定论的仅 2 条", out, "还有没定论的存档(抽取失败) → 判失败")
+        # 状态文件缺失 / 旧的三值格式: 走保守方向
+        out = self._quiet_day_block(None, raw_n=3, norm_ok=1)
+        self.assertIn("有定论的仅 0 条", out)
+        out = self._quiet_day_block({"ledger_skip": 3, "recent_reject": 0, "rejected": 0},
+                                    raw_n=3, norm_ok=1)
+        self.assertIn("RESULT=[]", out, "旧版三值文件仍可读(缺的字段按 0)")
+
+    def test_normalize_rc2_is_normalized_before_final_check(self):
+        text = self._text()
+        i_tip = text.index("[提示] 入库部分完成(有校验失败/旧闻拒收, rc=2) —— 非整轮失败, 已照常出报")
+        i_zero = text.index("RC=0", i_tip)
+        i_done = text.index("确定性加工完成(单轮微调用, 无 Agent 会话)", i_tip)
+        self.assertLess(i_zero, i_done, "rc=2 必须在终检之前归零")
+        self.assertIn('if [ "$RC" -eq 0 ] || [ "$RC" -eq 2 ]; then NORM_OK=1; fi', text)
+
+    def test_reject_memory_settings_are_exported(self):
+        text = self._text()
+        self.assertIn('export EXTRACT_REJECT_MEMORY_DAYS="${EXTRACT_REJECT_MEMORY_DAYS:-7}"', text)
+        self.assertIn('export EXTRACT_REJECT_MEMORY_HITS="${EXTRACT_REJECT_MEMORY_HITS:-2}"', text)
+        self.assertEqual(text.count("--stage carry"), 1, "补抽编排点不因本次改动增减")
+
+    def test_backbone_results_are_recorded_and_checked(self):
+        text = self._text()
+        self.assertEqual(text.count("backbone_health.py\" --record"), 2, "ePing 与 EUR-Lex 各登记一次")
+        self.assertIn("--source eping --rc \"$BB_EPING_RC\"", text)
+        self.assertIn("--source eurlex --rc \"$BB_EURLEX_RC\"", text)
+        self.assertIn("--check --date \"$SCAN_DATE\"", text)
+        self.assertIn("骨干源连续失败达断流阈值", text)
+        i_rec = text.index("--source eurlex --rc")
+        self.assertLess(text.index("--source eping --rc"), i_rec)
+        # 未配置凭据(退出码 3)记「未跑」, 不能记成成功
+        i = text.index("BB_EURLEX_RC=$?")
+        self.assertIn("3)", text[i:i + 400])
+        self.assertIn("BB_EURLEX_RC=skipped", text[i:i + 400])
 
 
 class ExtractionUrlKeyTests(unittest.TestCase):
@@ -6353,6 +7060,14 @@ class PanelApiCompressionTests(unittest.TestCase):
         sys.path.insert(0, REPO)
         import webapp.app as radar_mod
         cls.radar = radar_mod
+        # 密封性(2026-12-12): 本类走真实 /api/events 路径, 而样例国名不在内置质心表 →
+        # 原先每跑一次都会真实访问一次 Nominatim(离线时白等一次 8s 超时, 还会把网络
+        # 闸门关 10 分钟)。地理编码与本类断言(gzip/ETag)无关, 一律桩成「查不到」。
+        geo_stub = mock.patch.object(radar_mod, "_nominatim_query", return_value=(None, False))
+        geo_stub.start()
+        cls.addClassCleanup(geo_stub.stop)
+        # 本类跑完把地理编码全局还原(同 Geo* 两类的纪律), 不给其后的用例类留状态。
+        cls.addClassCleanup(_snapshot_geo_globals(radar_mod))
         # 桩库放几条记录, 让 /api/events 的响应体 >1KB(gzip 门槛)
         from normalize import fill_defaults, open_db, upsert
         con = open_db(os.environ["EPIDEMIC_DB"])
@@ -6460,6 +7175,8 @@ class GeoCenterTests(unittest.TestCase):
 
     def setUp(self):
         import tempfile
+        # 先拍快照再改全局, 用例结束(无论成败)自动还原 —— 不还给其后的用例类留残留状态
+        self.addCleanup(_snapshot_geo_globals(self.radar))
         self.tmp = tempfile.mkdtemp(prefix="geo-cache-")
         self.radar.GEO_CACHE = os.path.join(self.tmp, "geocache.json")
         self.radar._geo_cache = None
@@ -6545,6 +7262,8 @@ class GeoCacheSeparationTests(unittest.TestCase):
 
     def setUp(self):
         import tempfile
+        # 先拍快照再改全局, 用例结束(无论成败)自动还原 —— 不还给其后的用例类留残留状态
+        self.addCleanup(_snapshot_geo_globals(self.radar))
         self.tmp = tempfile.mkdtemp(prefix="geo-sep-")
         self.radar.GEO_CACHE = os.path.join(self.tmp, "geocache.json")
         self.radar._geo_cache = None

@@ -109,9 +109,11 @@ def report(raw_dir, days, focus_day=None):
             cause = det.get("cause") or "?"
             code = det.get("probe_code")
             note = det.get("probe_note") or ""
-            # 连续死天数(从最近一天往回数)
+            # 连续死天数(从最近一天往回数)。ordered 是旧→新, 必须倒着数 ——
+            # 2026-12-19 修: 原来顺着数, "连死"实际是"从最早一天起连死", 中途活过
+            # 一天的源连死数被清成 0(2026-10-30 ~ 12-19 的 au-agriculture 就是这种)。
             streak = 0
-            for d in ordered:
+            for d in reversed(ordered):
                 if any(r[0] == d for r in rows):
                     streak += 1
                 else:

@@ -178,14 +178,35 @@ def parse_notices(xml_text):
     return total, out
 
 
-def discover(creds, start_date):
+class DiscoveryFailed(RuntimeError):
+    """发现层查询失败(空响应 / 故障响应 / 响应形状漂移) —— 与「确实 0 条」是两回事。"""
+
+
+def discover(creds, start_date, query=None):
     """PD>=start 的分页查询, 返回 (totalhits, [{celex,title,pubdate}])。
-    空响应/故障 fail-open 返回空列表(本轮放弃, 下轮重试)。"""
+
+    **首页查询失败抛 DiscoveryFailed**(2026-12-19 修, known-issues M53/M54):
+    此前空响应与故障响应(SOAP Fault)都静默返回空列表、退出码 0 —— 在日志与
+    闸门上与「欧盟这 7 天没发法规」完全等价, M53 那种每轮必挂的故障因此在生产
+    连跑 7 天没人发现。失败必须以非零退出码暴露, 骨干源台账(backbone_health)
+    才能按「连续失败」报警。
+
+    后续页失败**不抛**: 已取到的条目照常处理(断点由 done-URL 去重保证, 下轮窗口
+    会把漏页带出来), 只打一行 WARN。
+
+    query: 查询函数(缺省 soap_query), 离线自检注入假实现。
+    """
+    query = query or soap_query
     q = "PD&gt;=%s" % start_date.replace("-", "")
     page, total, items = 1, 0, []
     while True:
-        resp = soap_query(q, page, creds)
+        resp = query(q, page, creds)
         if not resp or "searchResults" not in resp:
+            if page == 1:
+                raise DiscoveryFailed("doQuery 首页无有效响应: %s"
+                                      % (repr((resp or "")[:160])))
+            print("[fetch_eurlex][WARN] 第 %d 页查询失败, 本轮只处理已取到的 %d 条"
+                  % (page, len(items)))
             return total, items
         total, notices = parse_notices(resp)
         items.extend(notices)
@@ -274,7 +295,11 @@ def collect_archive(raw_dir, date_str, celex, title, text,
 
 def run(date_str, max_archives_per_day=0):
     """主流程: SOAP 日期查询 -> 标题过滤 -> CELLAR 全文存档 -> 追加候选。
-    返回存档数。无状态文件: 日期窗口由业务日期推导, done-URL 去重防重放。"""
+    返回存档数。无状态文件: 日期窗口由业务日期推导, done-URL 去重防重放。
+
+    失败以异常上抛(DiscoveryFailed / RuntimeError), 由 main 统一转成退出码 1 ——
+    「查询失败」「存档崩溃」「取文整体失败」都不许再伪装成「本轮 0 件、rc=0」。
+    """
     from collect import count_archives
     creds = _load_ws_creds()
     if not creds[0] or not creds[1]:
@@ -297,11 +322,13 @@ def run(date_str, max_archives_per_day=0):
     start_date = (today - datetime.timedelta(days=WINDOW_DAYS)).isoformat()
     total, items = discover(creds, start_date)
     if not items:
-        print("[fetch_eurlex] PD>=%s 无结果(或查询失败), 本轮 0 件" % start_date)
+        # 走到这里说明首页查询成功、确实 0 条(查询失败在 discover 里已抛 DiscoveryFailed)
+        print("[fetch_eurlex] PD>=%s 无结果, 本轮 0 件" % start_date)
         return 0
     print("[fetch_eurlex] PD>=%s 共 %d 条, 过滤后处理" % (start_date, total))
 
     n_arch, n_food, n_nonsp, n_fail = 0, 0, 0, 0
+    n_try = 0
     for it in items:
         url = CELLAR + it["celex"]
         if url in done:
@@ -318,6 +345,7 @@ def run(date_str, max_archives_per_day=0):
                 count_archives(raw_dir) >= max_archives_per_day:
             print("[fetch_eurlex] 当日存档触顶, 余件下轮补(done-URL 去重不会丢件)")
             return n_arch
+        n_try += 1
         html = fetch_doc(it["celex"])
         if not html:
             n_fail += 1
@@ -331,7 +359,9 @@ def run(date_str, max_archives_per_day=0):
             print("[fetch_eurlex] 当日存档触顶(collect 拒绝), 余件下轮补")
             return n_arch
         if r == "fail":
-            return n_arch               # 系统性失败: 停本轮保断点
+            # 系统性失败: 停本轮保断点。退出码必须是失败(2026-12-19, M54): 原来
+            # 返回已存条数、rc=0, collect 整轮崩溃在台账上与「欧盟今天没发检疫法规」等价。
+            raise RuntimeError("存档系统性失败(collect 崩溃), 本轮中止于 %s" % it["celex"])
         n_arch += 1
         with open(cand_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({
@@ -345,6 +375,11 @@ def run(date_str, max_archives_per_day=0):
             }, ensure_ascii=False) + "\n")
     print("[fetch_eurlex] EU act 新存档 %d 条(食品剔除 %d, 非检疫剔除 %d, 取文失败 %d)"
           % (n_arch, n_food, n_nonsp, n_fail))
+    # 取文层整体失败(CELLAR 不可达): 尝试了 ≥3 份且**全部**取不到 → 判本轮失败
+    # (2026-12-19, M54)。阈值取 3: 窗口里恰好只有一两份短公报(正文不足 2000 字节,
+    # fetch_doc 恒返回空)时不算 —— 单份文档在窗口内天天失败, 不该点亮连续失败告警。
+    if n_try >= 3 and n_fail == n_try:
+        raise RuntimeError("取文层整体失败: 尝试 %d 份全部取不到(CELLAR 不可达?)" % n_try)
     return n_arch
 
 
@@ -396,6 +431,30 @@ def _selftest():
     today = datetime.date.fromisoformat(biz_today())
     check(re.match(r"^\d{8}$", (today - datetime.timedelta(days=WINDOW_DAYS)).strftime("%Y%m%d"))
           is not None, "窗口日期 YYYYMMDD 形态")
+    # 8) 发现层: 查询失败 ≠ 0 条(2026-12-19, M53/M54)
+    one = ("<totalhits>1</totalhits><result><NOTICE><EXPRESSION><EXPRESSION_TITLE>"
+           "<LANG>en</LANG><VALUE>Commission Implementing Regulation on plant health</VALUE>"
+           "</EXPRESSION_TITLE></EXPRESSION><WORK><ID_CELEX><VALUE>32026R0551</VALUE>"
+           "</ID_CELEX></WORK></NOTICE></result>")
+
+    def _raises(responses):
+        try:
+            discover(("u", "p"), "2026-11-12", query=lambda *_a, _r=iter(responses), **_k: next(_r))
+        except DiscoveryFailed:
+            return True
+        return False
+
+    check(_raises([""]), "首页空响应 → 抛 DiscoveryFailed(不再伪装成 0 条)")
+    check(_raises(['<env:Envelope><env:Body><env:Fault><env:Code><env:Value>env:Sender</env:Value>'
+                   '</env:Code></env:Fault></env:Body></env:Envelope>']),
+          "SOAP Fault 响应 → 抛 DiscoveryFailed")
+    genuine_empty = discover(("u", "p"), "2026-11-12",
+                             query=lambda *_a, **_k: "<searchResults><totalhits>0</totalhits></searchResults>")
+    check(genuine_empty == (0, []), "确实 0 条 → (0, []) 正常返回, 不判失败")
+    pages = iter(["<searchResults><totalhits>150</totalhits>" + one + "</searchResults>", ""])
+    partial = discover(("u", "p"), "2026-11-12",
+                       query=lambda *_a, _r=pages, **_k: next(_r))
+    check(len(partial[1]) == 1 and partial[0] == 150, "后续页失败不抛: 已取到的条目照常处理")
 
     if fails:
         print("[selftest] %d 项失败: %s" % (len(fails), "; ".join(fails)))
@@ -418,8 +477,17 @@ def main():
     if not args.archive:
         print("[fetch_eurlex] 仅预览(加 --archive 才落盘)")
         return 0
+    # 未配置 ≠ 失败 ≠ 成功: 退出码 3, run_scan 把它登记成「未跑」而不是「成功」——
+    # 否则一台没配凭据的机器在骨干源台账上天天显示 ○ 成功(2026-12-19, M54)。
+    if not all(_load_ws_creds()):
+        print("[fetch_eurlex] 缺 EURLEX_WS_USER/EURLEX_WS_PASSWORD(~/.hermes/.env), 跳过本轮")
+        return 3
     try:
         run(args.date, args.max_archives_per_day)
+    except DiscoveryFailed as exc:
+        # 退出码 1 = 本轮骨干失败: backbone_health 按 rc 记连续失败, 连续 2 轮标红。
+        print("[fetch_eurlex][WARN] 发现层查询失败(不阻塞主取数, 下轮重试): %s" % exc)
+        return 1
     except Exception as exc:              # fail-open: 骨干增强不阻塞主取数
         print("[fetch_eurlex][WARN] 运行失败(不阻塞主取数): %s" % exc)
         return 1

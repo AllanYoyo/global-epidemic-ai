@@ -342,13 +342,42 @@ def _is_tbt(rec):
     return not any(h in hay for h in QUARANTINE_TBT_HINTS)
 
 
+def _passes_prescreen(r):
+    """存档前的动作预筛: SPS 面免关键词预筛(2026-12-19), 其余照旧。
+
+    为什么 SPS 不再过 `_is_action`(全成员 30 天实测, 截止 2026-12-19):
+    201 条 SPS 通报里有 102 条被关键词预筛丢掉, 其中多数是食品类(丢得对, 下游
+    食品闸门也会拒), 但**至少 9 条是真检疫政策** —— 菲律宾 BAI 备忘录通函实施
+    推迟、萨尔瓦多《植物卫生条例》《动物卫生条例》、泰国 DLD 非洲猪瘟/禽流感
+    恢复程序(两份)、智利第 11.094 号决议(进境样品与产品管制)、摩尔多瓦动物卫生
+    证书样式与准入国家名单。共同点: 标题是法规名/标准名/文号, 不含任何既有动作
+    词; NEGATIVE_HINTS 里的 "notification of"/"circular" 还会把通函类正面命中
+    成"非措施"。丢弃不留痕, 事后无从发现。
+
+    SPS 通报按定义就是卫生与植物检疫措施 —— 整面都是本系统的采集对象, 食品类
+    由下游确定性闸门(scope_guard)与 LLM 挡。预筛是 Agent 时代省 token 的产物,
+    现在每份只是一次直连调用, 且窗口内同一份文档只判一次(台账过滤 + 已拒记忆)。
+    TBT 面不变: 仍走「食品黑名单 → 检疫白名单」(`_is_tbt`)加本预筛。
+    area 字段缺失时保持旧行为(fail-open 由 _is_action 决定), 不因形状漂移整面放开。
+    """
+    if str(r.get("area") or "").strip().upper() == "SPS":
+        return True
+    return parse_eping._is_action(r)
+
+
 def archive_items(items, date_str, raw_dir, max_archives_per_day, archive_lock):
     """预筛 + 存档 + 追加候选。返回 (存档数, 预筛数, 触顶?)。"""
     json_path = os.path.join(raw_dir, "eping.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"items": items}, f, ensure_ascii=False)
     recs = parse_eping._from_json(json_path)
-    chosen = [r for r in recs if r["url"] and parse_eping._is_action(r) and r["dist"]]
+    chosen = [r for r in recs if r["url"] and r["dist"] and _passes_prescreen(r)]
+    # 留痕: SPS 面有多少条是旧版关键词预筛会丢掉的(可见性 —— 这道闸曾经静默丢真政策)
+    n_sps_rescued = sum(1 for r in chosen
+                        if str(r.get("area") or "").strip().upper() == "SPS"
+                        and not parse_eping._is_action(r))
+    if n_sps_rescued:
+        print("[fetch_eping] SPS 免关键词预筛: %d 条标题无动作词(旧版会被丢)" % n_sps_rescued)
     tbt_n = sum(1 for r in chosen if _is_tbt(r))
     chosen = [r for r in chosen if not _is_tbt(r)]
     if tbt_n:
@@ -584,12 +613,29 @@ def _selftest():
         sample_add_tbt = dict(sample_add, id="120845", area="TBT",
                               documentSymbol="G/TBT/N/TUR/71/Rev.1/Add.1",
                               title="The Turkish Food Codex Communique on Distilled Alcoholic Beverages")
+        # 2026-12-19 (A1) 新增两条对照: SPS 法规名标题(无动作词, 真检疫政策, 旧版被
+        # 关键词预筛静默丢掉 —— 实锤: 萨尔瓦多《植物卫生条例》) 与 TBT 表单类标题
+        # (过了检疫白名单但无动作词, TBT 面照旧不收)。
+        sample_sps_law = dict(sample, id="19882", documentSymbol="G/SPS/N/SLV/90",
+                              notifyingMember="El Salvador", notifyingMemberCode="C222",
+                              title="Reglamento de Sanidad Vegetal (Plant Health Regulations)",
+                              description="&lt;p&gt;Reglamento de sanidad vegetal&lt;/p&gt;",
+                              productsFreeText="Plants",
+                              keywords=[{"id": 30, "name": "Plant health"}],
+                              notifiedDocumentLink="https://members.wto.org/crnattachments/2016/SPS/SLV/16_4902_00_e.pdf")
+        sample_tbt_form = dict(sample, area="TBT", id="19884",
+                               documentSymbol="G/TBT/N/EEC/5690",
+                               title="Labelling of plant protection equipment and "
+                                     "plant health certificate forms",
+                               productsFreeText="Labels",
+                               notifiedDocumentLink="https://members.wto.org/crnattachments/2016/TBT/EEC/16_4909_00_e.pdf")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"items": [sample, sample_tbt, sample_tbt_pest, sample_tbt_phyto,
-                                 sample_add, sample_add_tbt]}, f)
+                                 sample_add, sample_add_tbt, sample_sps_law,
+                                 sample_tbt_form]}, f)
         recs = parse_eping._from_json(path)
         r = recs[0]
-        check(len(recs) == 6, "样本六条都解析")
+        check(len(recs) == 8, "样本八条都解析")
         check(_is_tbt(recs[1]) and _is_tbt(recs[2]),
               "TBT 默认剔除; 农药类 TBT 同样剔除(2026-11-02 收紧: 农药/残留属食安口径)")
         check(not _is_tbt(recs[3]),
@@ -602,6 +648,15 @@ def _selftest():
         check(recs[1]["area"] == "TBT" and _is_tbt(recs[1]),
               "area 字段随 API 落到记录, TBT 可判")
         check(not _is_tbt(r), "area 缺失时放行(fail-open, 防形状漂移清空 ePing 面)")
+        # ---- A1: SPS 面免关键词预筛 ----
+        check(not parse_eping._is_action(recs[6]) and _passes_prescreen(recs[6]),
+              "SPS 法规名标题无动作词 → 仍存档(A1 免关键词预筛; 旧版静默丢弃)")
+        check(not _is_tbt(recs[7]) and not _passes_prescreen(recs[7]),
+              "TBT 面照旧要动作词(过检疫白名单≠免预筛)")
+        no_area = dict(sample_sps_law)
+        no_area.pop("area")
+        check(not _passes_prescreen(no_area),
+              "area 缺失时不整面放开(保持旧的 _is_action 判定)")
         page = synth_html(sample)
         check("G/SPS/N/USA/1234" in page and "crnattachments" in page
               and "Establishes provisions" in page, "综合档案含文号/直链/原文描述")

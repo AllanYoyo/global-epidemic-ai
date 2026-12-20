@@ -160,6 +160,11 @@ policy_eping_watch_countries:
 #   某个源页面噪声特别大时单独收紧关注面(只看正文、不看导航/日期戳), 而不是全局改。
 #   链条里每一步都是 fetchlib/filters.py 的过滤器名; 写错的名字会告警并回退默认链
 #   (不会静默忽略 —— 配置写了却不生效是本仓库反复吃过的亏)。
+# max_per_source(可选, 2026-12-19 引入): 该源的**单日存档配额**, 1~20 的整数; 缺省用
+#   全局默认 2。只给高产源放开 —— 依据是近 35 天的"存档→入库"实测: 全局 2 条是
+#   Agent 时代防 LLM 洪水的口径, 现在取数零 LLM、抽取一份只一次调用, 高产源被它
+#   天天截断(uk-defra 15 天 12 天触顶、uy-mgap 10 天、ar-senasa 7 天)而零产出源
+#   照样占满。零产出的源**不要**调高; 写错(非整数/越界)会告警并回退默认配额。
 sources:
   # ========== Tier 1: 官方权威 ==========
   - id: woah-wahis
@@ -591,6 +596,8 @@ sources:
     tier: 1
     schedule: weekly
     track: policy
+    # 近 35 天 54 份存档仅 2 份入库, 10/15 天被截断: 配合标题预筛把名额让给真政策
+    max_per_source: 5
     lang: [es, en]
     method: browse
     notes: |
@@ -913,6 +920,8 @@ sources:
     tier: 1
     schedule: am
     track: policy
+    # B 级源(文章页验日期才进窗), 2026-12-19 验证队列轮转后才出候选
+    max_per_source: 5
     lang: [pt, en]
     method: browse
     notes: 动植物产品准入与检疫法规
@@ -923,6 +932,8 @@ sources:
     tier: 1
     schedule: am
     track: policy
+    # 近 35 天 27 份存档 14 份入库(52%), 7/15 天被默认配额截断
+    max_per_source: 5
     lang: [es, en]
     method: browse
     notes: 动物/植物产品和区域化措施
@@ -944,6 +955,8 @@ sources:
     tier: 1
     schedule: weekly
     track: policy
+    # 近 35 天 60 份存档 29 份入库, 12/15 天被截断(禽流感划区天天 >2 条)
+    max_per_source: 5
     lang: [en]
     method: browse
     notes: 英国动物与植物卫生和法规

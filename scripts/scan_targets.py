@@ -58,13 +58,15 @@ def _val(s):
 
 
 def parse_sources(text):
-    """源表: id -> {name, url, tier, track, attention_filter}。只认两空格缩进的 '- id:' 块。
+    """源表: id -> {name, url, tier, track, attention_filter, max_per_source}。只认两空格缩进的 '- id:' 块。
 
     attention_filter(可选, 2026-10-29 引入 urlwatch 内核): 该源的**关注面过滤链**,
     形如 `attention_filter: [html2text, strip, sha1sum]`。缺省用全局默认链
     (policy_fetch.DEFAULT_ATTENTION_FILTER)。存在的意义是让"某源页面噪声特别大"
     时可以单独收紧关注面, 而不是全局改 —— 但**必须真的生效**: 解析器认这个键,
     policy_fetch 会校验并使用它(未知过滤器名会告警并回退默认链, 不静默忽略)。
+    max_per_source(可选, 2026-12-19): 该源的单日存档配额(1~20), policy_fetch 校验
+    并使用; 缺省用全局默认 2。只给高产源放开。
     """
     sources = {}
     cur = None
@@ -76,7 +78,7 @@ def parse_sources(text):
             continue
         if cur is None:
             continue
-        m = re.match(r"^    (name|url|tier|track|attention_filter|alt_urls): (.*)$", line)
+        m = re.match(r"^    (name|url|tier|track|attention_filter|alt_urls|max_per_source): (.*)$", line)
         if m:
             sources[cur][m.group(1)] = _val(m.group(2))
         elif line.startswith(("  - ", "  #", "  \n")) or re.match(r"^\S", line):

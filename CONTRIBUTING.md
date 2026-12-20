@@ -46,20 +46,21 @@
 `prompts/policy-extraction.md` 与 `prompts/policy-impact.md` 是数据合同的一部分，改动视同改合同。
 
 1. **先读敏感区文件**：`docs/event-schema.md`（字段权威定义）、`prompts/policy-impact.md` 现行研判口径——两份 prompt 的输出约定必须与之一致。
-2. **用 `examples/` 做回归样例**：`examples/sample-policy-events.json` 是标准输入样例；改动抽取 prompt 后，用旧样例喂新 prompt，比对产出 JSON 是否仍满足 `normalize.py` 校验：
+2. **用 `examples/` 做回归样例**：`examples/sample-policy-events.json` 是标准输入样例；改动抽取 prompt 后，用旧样例喂新 prompt，比对产出 JSON 是否仍满足 `normalize.py` 校验（演示数据是历史日期，要关掉旧闻拦截）：
 
    ```bash
-   python scripts/normalize.py --input examples/sample-policy-events.json --out /tmp/events/ --db
+   python scripts/normalize.py --input examples/sample-policy-events.json --out /tmp/events/ --db --max-age-days 0
    ```
 
-   `examples/verify-patch.json` 是核验/研判写回的样例补丁。
+   `examples/verify-patch.json` 是核验写回的样例补丁：同一条政策的**完整记录**加上核验结论，重新提交后按 `event_id` 合并更新（入库校验对每条记录都要求字段齐备，只带核验字段的"部分补丁"过不了校验）。
 3. **研判口径回归**：改 `policy-impact.md` 后，对同一批已核验记录重跑四维打分，用 `python scripts/risk.py --list-pending` 核对 score/level/focus 推导结果与权重合同（trade*0.35 + biosecurity*0.30 + response*0.25 + alignment*0.10）一致；四维齐全时 score/level/focus 由代码推导，prompt 里不允许出现与之冲突的手写规则。
 4. **提示词改动随带三处同步**（见 AGENTS.md 数据合同节）：normalize.py、docs/event-schema.md、report.py/report_docx.py 展示层。只改了 prompt 措辞不涉及字段的，说明理由即可。
 
 ## 3. PR 检查清单
 
-提交前逐项自查（本仓库无测试套件、无 linter，人工核对即清单本身）：
+提交前逐项自查（测试是 stdlib unittest，先跑 `python scripts/run_tests.py`；没有 linter，其余靠人工核对）：
 
+- [ ] **回归测试**：`python scripts/run_tests.py` 全绿（两个测试文件 + `run_scan.sh` 语法检查）。新增用例不得真联网、不得读写仓库内的 `data/` 与 `database/`。
 - [ ] **口径**：只涉及政策监测；未重新引入疫情事件管线；未把中国海关总署加入采集源。
 - [ ] **数据合同**：改字段/枚举时，normalize.py、docs/event-schema.md、两个 prompt、report.py/report_docx.py 展示层已同步。
 - [ ] **中文文案**：docstring、CLI 输出、校验报错、文档一律中文；注释中文、贴近现有 `%` 格式化风格；stdlib 优先（urllib 而非 requests）。
@@ -74,7 +75,7 @@
   python scripts/normalize.py --input examples/sample-policy-events.json --db
   python scripts/report.py --excel --docx          # 缺依赖时观察 CSV 降级
   python scripts/push_report.py --date $(date +%F) --dry-run
-  python webapp/app.py                             # 面板能起, events API 需 record_type=policy
+  python webapp/app.py                             # 面板能起, /api/events 只返回政策记录(record_type=policy 的过滤写死在服务端)
   ```
 
 - [ ] **提交信息**：conventional commits（`feat/fix/docs/chore(scope)`），风格对齐 git log。
@@ -82,5 +83,5 @@
 ## 4. 其他约定
 
 - 开发在 Windows，生产是 Linux VPS：注意路径分隔符、CJK 字体（templates/base.py 按 platform 选择）差异。
-- 面板只读 + 一键生成日报，勿把 webapp 裸暴露公网；events API 必须显式 `record_type=policy` 才返回数据。
+- 面板只读 + 一键生成日报，勿把 webapp 裸暴露公网；events API 在服务端写死只返回 `record_type=policy` 的记录（接口无查询参数）。
 - 拿不准是否该改的地方，优先看 `AGENTS.md` 的"数据合同（改动需同步多处）"与"敏感区改动前先读"两节。

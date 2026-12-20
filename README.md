@@ -10,13 +10,14 @@
 
 ```text
 run_scan.sh policy (定时入口, 默认确定性管线)
-  → scripts/fetch_pages.py      零 LLM 取数: 通道预探 → curl 并行抓入口页
-                                → 链接日期窗口过滤(7天) → 原文存档(≤12 条/日)
-  → scripts/extract_records.py  每份存档一次 hermes -z 单轮微调用: 抽取 + 研判字段
-  → scripts/normalize.py        校验 + event_id + 入库
-  → scripts/extract_records.py --stage risk   按 url→event_id 确定性写回研判
-  → scripts/report.py           Markdown 日报(Excel/Word 按需人工生成)
-  → scripts/push_report.py      推送(读范围锁执行)
+  → scripts/policy_fetch.py      零 LLM 取数(urlwatch 内核): 通道预探 → 条件请求抓入口页
+                                  → 链接日期窗口过滤(7天) → 原文存档(每源 ≤2 条, 当日默认不限量)
+                                  (另有 fetch_eping.py / fetch_eurlex.py 通报骨干, 失败不阻塞)
+  → scripts/extract_records.py   每份存档一次直连 LLM 单轮调用: 抽取 + 研判字段
+  → scripts/normalize.py         校验 + event_id + 入库(重复入库按 event_id 合并)
+  → scripts/extract_records.py --stage risk   按语义键定位记录, 确定性写回研判
+  → scripts/report.py            Markdown 日报(Excel/Word 按需人工生成)
+  → scripts/push_report.py       推送(读范围锁执行)
 ```
 
 会话内的交互式检索入口仍是 `skills/global-policy-search`；会话补数走 `run_scan.sh policy --stage fetch`（带超时看护 / 幂等锁 / 预算刹车）。

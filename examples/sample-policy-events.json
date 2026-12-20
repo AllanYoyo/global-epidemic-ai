@@ -16,7 +16,7 @@
     "event_date": "2026-09-15",
     "effective_until": null,
     "scope": "全境口岸",
-    "source": {"tier": 1, "name": "演示国甲农业部", "url": "https://example.com/policy-demo-1", "publish_date": "2026-09-15", "quote": "The ministry suspends imports of fresh beef from Demo Land Beta effective immediately (演示数据)"},
+    "source": {"tier": 1, "name": "演示国甲农业部", "url": "https://demo.example.gov/policy-demo-1", "publish_date": "2026-09-15", "quote": "The ministry suspends imports of fresh beef from Demo Land Beta effective immediately (演示数据)"},
     "impact_type": "约束",
     "impact_level": "高影响",
     "china_relevance": "间接影响",
@@ -41,7 +41,7 @@
     "event_date": "2026-09-14",
     "effective_until": null,
     "scope": null,
-    "source": {"tier": 1, "name": "演示国乙检疫局", "url": "https://example.com/policy-demo-2", "publish_date": "2026-09-14", "quote": "Given no new HPAI outbreaks for 3 months, the ban on poultry from Demo Land Alpha is lifted (演示数据)"},
+    "source": {"tier": 1, "name": "演示国乙检疫局", "url": "https://demo.example.gov/policy-demo-2", "publish_date": "2026-09-14", "quote": "Given no new HPAI outbreaks for 3 months, the ban on poultry from Demo Land Alpha is lifted (演示数据)"},
     "cross_sources": [{"tier": 2, "name": "演示行业媒体", "url": "https://example.com/policy-demo-2b", "publish_date": "2026-09-15", "quote": "trade resumes after HPAI ban lifted (演示数据)"}],
     "summary_cn": "演示国乙确认连续3个月无新发禽流感后解除对演示国甲禽肉禁令(演示数据)"
   },
@@ -62,7 +62,7 @@
     "event_date": "2026-09-16",
     "effective_until": null,
     "scope": "全部入境种苗企业",
-    "source": {"tier": 1, "name": "演示国丙植物保护局", "url": "https://example.com/policy-demo-3", "publish_date": "2026-09-16", "quote": "ToBRFV interception rate rising; imported tomato seedlings must complete 30-day quarantine (演示数据)"},
+    "source": {"tier": 1, "name": "演示国丙植物保护局", "url": "https://demo.example.gov/policy-demo-3", "publish_date": "2026-09-16", "quote": "ToBRFV interception rate rising; imported tomato seedlings must complete 30-day quarantine (演示数据)"},
     "summary_cn": "演示国丙针对ToBRFV拦截率上升, 对番茄种苗加施30天入境隔离(演示数据)"
   },
   {
@@ -82,7 +82,7 @@
     "event_date": "2026-09-17",
     "effective_until": null,
     "scope": "全部活兔与活蜜蜂进口商",
-    "source": {"tier": 1, "name": "演示国丁农林部门", "url": "https://example.com/policy-demo-4", "publish_date": "2026-09-17", "quote": "Live rabbits and live bees will be added to the advance notification scheme for animal imports (演示数据)"},
+    "source": {"tier": 1, "name": "演示国丁农林部门", "url": "https://demo.example.gov/policy-demo-4", "publish_date": "2026-09-17", "quote": "Live rabbits and live bees will be added to the advance notification scheme for animal imports (演示数据)"},
     "summary_cn": "演示国丁拟将活兔及活蜜蜂纳入动物进口前通报制度, 处于草案阶段(演示数据)"
   }
 ]

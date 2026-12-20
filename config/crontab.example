@@ -1,7 +1,11 @@
 # 疫见全球 · 定时调度示例
 # 安装: crontab -e 后粘贴以下内容(去掉行首 # 号)
 # 前提:
-#   1) 确认服务器时区: timedatectl (应为 Asia/Shanghai, 否则时间会错位)
+#   1) 时刻按**服务器时区**解释。脚本内部的业务日期固定按东八区算, 不依赖服务器时区,
+#      所以服务器是什么时区都行, 但下面的时刻要照服务器时区填:
+#      服务器 = Asia/Shanghai → 照抄; 服务器 = Etc/UTC(生产 VPS 现状) → 换算成 UTC 再填
+#      (北京 07:30 = UTC 23:30, 即 `30 23 * * *`)。别用 `TZ=` 行改调度时区: Ubuntu 的 cron
+#      只把它当作业环境变量, 不认它做调度时区(2026-10 实测因此错跑 8 小时)。
 #   2) 环境变量写入 ~/.hermes/.env(run_scan.sh 自动加载), 尤其是 HERMES_RUN_CMD
 #   3) cron 的 PATH 精简, 建议在 crontab 顶部补一行:
 #      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

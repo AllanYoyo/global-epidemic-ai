@@ -2240,9 +2240,25 @@ class TokenEconomyTests(unittest.TestCase):
         for sid in ("au-agriculture", "vn-mard"):
             self.assertNotIn(sid, sids, "已退役源仍在 policy 档: %s" % sid)
             self.assertEqual(scan_targets.load_sources()[sid].get("track"), "background", sid)
+        # 2026-12-21 第二批(known-issues S5): 域名解析失败的五个源与四个结构性零产出
+        # 的占位入口退役为 background; de-fli 改 outbreak(疫情报告系统, 不产政策)
+        sources = scan_targets.load_sources()
+        for sid in ("ru-rshn-khv", "la-mafd", "mm-myanmar", "kp-vet", "ph-bpi",
+                    "us-state-agri", "wto-eping", "eu-sante-sers", "eu-eurlex", "de-fli"):
+            self.assertNotIn(sid, sids, "已退役源仍在 policy 档: %s" % sid)
+        for sid in ("ru-rshn-khv", "la-mafd", "mm-myanmar", "kp-vet", "ph-bpi",
+                    "us-state-agri", "wto-eping", "eu-sante-sers", "eu-eurlex"):
+            self.assertEqual(sources[sid].get("track"), "background", sid)
+        self.assertEqual(sources["de-fli"].get("track"), "outbreak")
+        # 退役不得伤及骨干: ePing / EUR-Lex 的块还在(骨干脚本按名称引用它们)
+        for sid in ("wto-eping", "eu-eurlex"):
+            self.assertIn("url", sources[sid], sid)
+        # 波兰 / 乌克兰仍在清单里(known-issues S1/S2 的已知实例, 见对应取数用例)
+        for sid in ("pl-wetgiw", "ua-dpss"):
+            self.assertIn(sid, sids, "源失明: %s" % sid)
         # 同源跨档重复挂载只扫一次
         self.assertEqual(len(sids), len(first))
-        self.assertGreaterEqual(len(first), 40)  # 47 policy 源的量级下限
+        self.assertGreaterEqual(len(first), 30)  # 37 policy 源的量级下限
         # 7 天并集 = 每日清单(全扫不变量)
         union = set(sids)
         for lst in lists[1:]:
@@ -2254,7 +2270,10 @@ class TokenEconomyTests(unittest.TestCase):
         import scan_targets
         out, _ = scan_targets.render("2026-10-27")
         self.assertRegex(out, r"ca-cfia https?://\S+")
-        self.assertRegex(out, r"wto-eping https?://\S+")
+        # 2026-12-21: wto-eping 退役为 background(前端应用的占位入口, ePing 骨干脚本
+        # 另跑), 不再进清单 —— 样例换成仍在扫的源
+        self.assertRegex(out, r"usda-aphis https?://\S+")
+        self.assertNotRegex(out, r"wto-eping https?://")
 
     def test_synth_candidates_writes_jsonl_and_merges_legacy(self):
         # synth 兜底: 输出 candidates.jsonl; 合并已有 jsonl + 旧数组版 candidates.json;
@@ -2439,8 +2458,10 @@ class FetchGroupingTests(unittest.TestCase):
         # 末块 4→5
         # 2026-12-21: kr-mafra-legis / kr-mafra-press 新增(+2), au-agriculture /
         # vn-mard 退役为 background(−2) → 仍 47 源, 分块不变
+        # 2026-12-21 第二批(known-issues S5): 九个占位/失效源退役(−9), de-fli 改
+        # outbreak(−1) → 37 源, 7 块(6×6+1)
         self.assertEqual(scan_targets.groups_info("2026-10-25"),
-                         {1: 6, 2: 6, 3: 6, 4: 6, 5: 6, 6: 6, 7: 6, 8: 5})
+                         {1: 6, 2: 6, 3: 6, 4: 6, 5: 6, 6: 6, 7: 1})
 
     def test_scan_targets_groups_cli_machine_readable(self):
         # run_scan.sh 逐 token 解析 n1=.. nK=.. —— 格式钉死防漂移(块数可变)
@@ -2467,6 +2488,55 @@ class FetchGroupingTests(unittest.TestCase):
         self.assertNotIn("\"", cleaned)
         self.assertNotIn("`", cleaned)
         self.assertNotIn("$", cleaned)
+
+    def test_probe_one_detects_challenge_page(self):
+        # 2026-12-21(S3): Incapsula 对非浏览器客户端返回 HTTP 200 + 不到 1KB 的挑战页
+        # (新西兰 Beehive / MPI、泰国畜牧厅实测)。旧探活只看状态码 → 判「活」→ 取数段
+        # 拿到 0 链接记「未变」→ 台账里成「假活」。现在: 200 但正文是挑战页 = dead, 死因
+        # 归 C; 多入口时换下一个入口试; 429(限流)也归 C, 不再提示「改降级链参数」。
+        import probe_channels as pc
+        challenge = ('<html style="height:100%"><head><META NAME="ROBOTS" CONTENT="NOINDEX, NOFOLLOW">'
+                     '</head><body><script src="/_Incapsula_Resource?CBUIRP=1"></script>'
+                     'Request unsuccessful. Incapsula incident ID: 1234-0000</body></html>')
+        normal = "<html><body><a href='/x'>a</a></body></html>"
+
+        def resp(code, body=""):
+            return mock.Mock(returncode=0, stdout=body + "\n%d %d" % (code, len(body)), stderr="")
+
+        def dns_fail(cmd, **k):
+            return mock.Mock(returncode=6, stdout="\n000", stderr="curl: (6) Could not resolve host")
+
+        # 200 + 挑战页 → dead, 状态码如实留 200, note 带标记, 死因 C
+        with mock.patch.object(pc.subprocess, "run", side_effect=lambda cmd, **k: resp(200, challenge)):
+            sid, code, state, note, ok = pc.probe_one("nz-beehive", "https://www.beehive.govt.nz/")
+        self.assertEqual((sid, state, ok), ("nz-beehive", "dead", ""))
+        self.assertEqual(code, 200)
+        self.assertIn(pc.CHALLENGE_NOTE, note)
+        self.assertEqual(pc.classify_dead_cause(code, note), pc.CAUSE_C)
+        # 200 + 正常页面 → ok(行为不变)
+        with mock.patch.object(pc.subprocess, "run", side_effect=lambda cmd, **k: resp(200, normal)):
+            self.assertEqual(pc.probe_one("x", "https://a.gov/")[2:4], ("ok", ""))
+        # 多入口: 主入口是挑战页, 备用入口正常 → 用备用入口(与「主入口死了换备用」同款)
+        with mock.patch.object(pc.subprocess, "run",
+                               side_effect=lambda cmd, **k: resp(200, challenge) if "bee" in cmd[-1] else resp(200, normal)):
+            got = pc.probe_one("nz", "https://www.beehive.govt.nz/", ["https://www.mpi.govt.nz/"])
+        self.assertEqual((got[2], got[4]), ("ok", "https://www.mpi.govt.nz/"))
+        # 主入口挑战页 + 备用入口 DNS 失败 → 按死源记, 保留更能说明死因的挑战页那条
+        with mock.patch.object(pc.subprocess, "run",
+                               side_effect=lambda cmd, **k: resp(200, challenge) if "bee" in cmd[-1] else dns_fail(cmd)):
+            sid, code, state, note, ok = pc.probe_one("nz", "https://www.beehive.govt.nz/", ["https://www.mpi.govt.nz/"])
+        self.assertEqual((state, ok), ("dead", ""))
+        self.assertIn(pc.CHALLENGE_NOTE, note)
+        self.assertEqual(pc.classify_dead_cause(code, note), pc.CAUSE_C)
+        # 限流归 C: 正解是退避, 「改降级链参数」的提示会带偏分诊
+        self.assertEqual(pc.classify_dead_cause(429, ""), pc.CAUSE_C)
+        self.assertEqual(pc.classify_dead_cause(403, ""), pc.CAUSE_C)
+        self.assertEqual(pc.classify_dead_cause(404, ""), pc.CAUSE_B)
+        self.assertEqual(pc.classify_dead_cause(0, "curl-exit-6"), pc.CAUSE_D)
+        # 正常页面不误判: 只认实测过的标记, 体积不作判据
+        self.assertEqual(pc.challenge_kind("<html><body>" + "x" * 50 + "</body></html>"), "")
+        self.assertEqual(pc.challenge_kind(b""), "")
+        self.assertEqual(pc.challenge_kind(None), "")
 
     def test_http_get_fallback_chain(self):
         # 2026-10-25 死源分诊修复(20死源中7个可复活): --http1.1 常驻 / SSL链错误
@@ -2770,6 +2840,71 @@ class PipelineP4Tests(unittest.TestCase):
             got = fetch_pages.verify_dates(to_verify, today)
         self.assertEqual([g[0] for g in got],
                          ["https://www.sag.gob.cl/noticias/sin-fecha-titulo-largo-del-articulo"])
+
+    def test_extract_links_honors_base_href(self):
+        # 2026-12-21(S1): 页面声明 <base href> 时相对链接按它解析(浏览器语义)。
+        # 波兰 WetGIW 的栏目页入口 + 相对链接 main/komunikaty/… 被拼成 /main/main/…
+        # 全部 404, 换入口后零产出一个多月。跨站过滤不受影响(仍认入口域)。
+        import fetch_pages
+        import datetime as dt
+        html = ('<html><head>%s</head><body>'
+                '<a href="main/komunikaty/Komunikat-HPAI/idn:3295">Komunikat HPAI</a>'
+                '<a href="/main/aktualnosci/x">站内绝对路径</a>'
+                '<a href="https://evil.example.org/main/news/a-very-long-slug-x">外站</a>'
+                '</body></html>')
+        entry = "https://www.wetgiw.gov.pl/main/aktualnosci"
+        hrefs = [h for h, _a in fetch_pages.extract_links(html % '<base href="https://www.wetgiw.gov.pl/" />', entry)]
+        self.assertEqual(hrefs[:2], ["https://www.wetgiw.gov.pl/main/komunikaty/Komunikat-HPAI/idn:3295",
+                                     "https://www.wetgiw.gov.pl/main/aktualnosci/x"])
+        # 没有 <base>: 按入口页解析的旧行为不变(入口是站点根时两者恰好相同 —— 缺陷只在
+        # 入口换到栏目页之后才暴露)
+        hrefs = [h for h, _a in fetch_pages.extract_links(html % "", entry)]
+        self.assertEqual(hrefs[0], "https://www.wetgiw.gov.pl/main/main/komunikaty/Komunikat-HPAI/idn:3295")
+        # <base> 解析出来不是 http(s) → 当没有
+        hrefs = [h for h, _a in fetch_pages.extract_links(html % '<base href="javascript:void(0)" />', entry)]
+        self.assertEqual(hrefs[0], "https://www.wetgiw.gov.pl/main/main/komunikaty/Komunikat-HPAI/idn:3295")
+        # <base> 指向别的站: 相对链接跟着解析过去, 但 pick_candidates 的同站过滤认入口域
+        # → 一个也不进候选(页面不能靠 <base> 把外站链接送进池子)
+        links = fetch_pages.extract_links(html % '<base href="https://evil.example.org/" />', entry)
+        confirmed, to_verify = fetch_pages.pick_candidates(links, entry, dt.date(2026, 12, 21))
+        self.assertEqual((confirmed, to_verify), ([], []))
+
+    def test_page_publish_date_finds_date_buried_after_title(self):
+        # 2026-12-21(S2): 发布日期排在两三万字之后(头部残留 + 多级菜单)的文章页,
+        # 旧扫描只看前 20000 字符 → 读不出 → 取数段判「过期」并提交快照 → 整源静默
+        # 零产出(乌克兰 DPSS 实测: 日期在第 40735 字符)。现在读不出时剥 <head>、以正文
+        # 标题为锚往后找; 标题之前(侧栏)的日期不算; 定位不到标题仍返回 None(与旧行为
+        # 一致); 前 20000 字符能读到时行为与之前完全一致。
+        import re
+        import fetch_pages
+        import datetime as dt
+        title = "Ukraine Implements European Animal Welfare Standards in Practice"
+        head = "<html><head><title>%s | SSUFSCP</title><style>%s</style></head>" % (title, "c" * 30000)
+        nav = "<nav>%s</nav>" % (" Services Regional offices Facilities and enterprises " * 500)   # ≈24K 字符, 无日期
+        page = (head + "<body>" + nav + "<h1>" + title + "</h1>"
+                "<div>posted 05 October 2026 17:16</div><p>Body text.</p></body></html>")
+        old_text = re.sub(r"<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", " ", page, flags=re.S))
+        self.assertGreater(old_text.find("05 October 2026"), 20000)          # 夹具前提: 旧扫描够不着
+        self.assertIsNone(fetch_pages.parse_date(old_text[:20000]))         # 旧逻辑: 读不出
+        self.assertEqual(fetch_pages.page_publish_date(page), dt.date(2026, 10, 5))
+        # 排在正文前面、且落在旧扫描窗口之外的带日期侧栏, 不得被当成发布日期
+        # (旧文 + 侧栏当日日期 = 旧闻天天被当新文存档) —— 这正是以标题为锚的理由
+        side = page.replace("</nav>", "</nav><aside>Latest news 18 December 2026</aside>")
+        self.assertEqual(fetch_pages.page_publish_date(side), dt.date(2026, 10, 5))
+        # 标题比对忽略空白: 行内标签被换成空格(「Report : Animal」)也要对得上
+        t2 = "DPSS Report: Animal Welfare Standards Update 2026"
+        p2 = ("<html><head><title>%s</title><style>%s</style></head><body>%s"
+              "<h1>DPSS Report<span>:</span> Animal Welfare Standards Update 2026</h1>"
+              "<div>posted 3 November 2026</div></body></html>") % (t2, "s" * 30000, nav)
+        self.assertEqual(fetch_pages.page_publish_date(p2), dt.date(2026, 11, 3))
+        # 标题在正文里定位不到 → None(不整页乱扫)
+        gone = page.replace("<h1>" + title + "</h1>", "<h1>Something else entirely</h1>")
+        self.assertIsNone(fetch_pages.page_publish_date(gone))
+        # 旧行为不变: 前 20000 字符能读到日期时照旧, 不走标题锚
+        easy = "<html><head><title>T</title></head><body><p>Published 3 March 2026</p></body></html>"
+        self.assertEqual(fetch_pages.page_publish_date(easy), dt.date(2026, 3, 3))
+        self.assertIsNone(fetch_pages.page_publish_date(""))
+        self.assertIsNone(fetch_pages.page_publish_date("<html><body>no date at all</body></html>"))
 
     def test_fetch_pages_max_total_zero_means_unlimited(self):
         # 2026-10-28: 当日存档总上限默认 0 = 不限(防洪水位移到单源 ≤2)。
@@ -4796,7 +4931,6 @@ class FetchEpingTests(unittest.TestCase):
             self.assertNotIn(label, picked_en,
                              "%s 只进 ePing 面, 不进国别源扫描" % label)
 
-
     def test_eping_watch_faces_do_not_depend_on_source_track(self):
         """2026-12-21 回归修复: ePing 关注面按国别行取, 与国别源的 track 脱钩。
 
@@ -4845,7 +4979,6 @@ class FetchEpingTests(unittest.TestCase):
             scan_targets.SOURCES_PATH = saved
             if tmp and os.path.exists(tmp):
                 os.unlink(tmp)
-
 
 
 class TaiwanNormalizationTests(unittest.TestCase):

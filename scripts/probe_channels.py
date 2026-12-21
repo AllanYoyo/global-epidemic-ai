@@ -10,11 +10,13 @@ execute_code, 逐轮全量重发上下文让单轮 cache 读高达 5M。探测�
 (记 search-log 一行), 只对 [ok] 通道做语义筛选与取数。
 
 口径:
-- 每个源入口 URL 一次 GET(-m 6 起步, 8 并发), 只看 HTTP 状态码, 不下载正文;
+- 每个源入口 URL 一次 GET(-m 6s 起步, 8 并发), 看 HTTP 状态码与正文开头(只用来认
+  反爬挑战页, 2026-12-21 起; 正文本来就要下载, 不多花请求);
 - 三层降级(http_get, 2026-10-25 死源分诊驱动): --http1.1 / SSL 链宽松重试(-k) /
   403 无 UA 重试 / 5xx 加长重试 —— 20 个死源中约 7 个由此复活, 降级触发记 note;
 - 200-399 = ok; 其余(含 000=连接失败/超时) = dead —— 与 channel_health.py
   从 search-log 归纳的「不可用」同口径(403/占位页/连接失败);
+  **例外: HTTP 200 但正文是反爬挑战页也记 dead**(Incapsula 型, 见 challenge_kind);
 - 输出按 sid 一行, 超过 48 行截断; 输出经与 channel_health 相同的清洗
   (无 ASCII 双引号/反引号/$), run_scan.sh 注入处还有第二层;
 - 幂等、只读、不编造; curl 缺失/全部失败时输出告警行但不报错(不阻塞跑批,
@@ -60,8 +62,16 @@ RC_HARD_DEAD = {6, 7, 47}
 # 死因分类(分诊表用; 见 scripts/dead_sources.py)
 CAUSE_A = "A-参数可救"      # TLS/超时/5xx: 换参数或换入口能救
 CAUSE_B = "B-入口配置错"    # 404/410/跳转: 入口 URL 错了, 改配置
-CAUSE_C = "C-反爬封锁"      # 403: WAF 拦爬虫, curl 无解
+CAUSE_C = "C-反爬封锁"      # 403/429/挑战页: WAF 或限流, curl 无解
 CAUSE_D = "D-源已失效"      # DNS 不解析/连不上: 域名或站点没了
+
+# 反爬挑战页(2026-12-21, known-issues S3): Incapsula 对非浏览器客户端返回
+# 「HTTP 200 + 不到 1KB 的 HTML 挑战页」—— 状态码看着是成功的, 旧探活据此判「活」,
+# 取数段拿到 0 链接记「未变」, 台账里成了「假活」(提示「入口页选错」, 方向被带偏)。
+# 新西兰 Beehive / MPI / biosecurity.govt.nz 与泰国畜牧厅实测都是这个形态;
+# RSS 端点返回的是同一个挑战页。标记只加实测过的; 只在正文前 4KB 里找。
+CHALLENGE_MARKERS = (b"_Incapsula_Resource", b"Incapsula incident ID")
+CHALLENGE_NOTE = "challenge-page:incapsula"
 
 
 def rc_of(why):
@@ -80,13 +90,31 @@ def rc_of(why):
     return 0
 
 
+def challenge_kind(body):
+    """响应体是不是反爬挑战页: 是返回标记(进探活 note), 不是返回 ''。只看前 4KB。
+
+    反爬系统用 HTTP 200 包着一张不到 1KB 的挑战页时, 状态码分不出死活 —— 必须看
+    正文标记(见 CHALLENGE_MARKERS)。正常页面不会带这些标记, 体积大小不作判据。
+    """
+    head = (body or b"")[:4096]
+    if isinstance(head, str):         # 桩/旧调用点可能给回文本
+        head = head.encode("utf-8", "ignore")
+    for mark in CHALLENGE_MARKERS:
+        if mark in head:
+            return CHALLENGE_NOTE
+    return ""
+
+
 def classify_dead_cause(code, note):
     """死因分类: (http_code, note) → A/B/C/D。
 
-    note 是降级链留痕, 死时末尾带最后一个 curl 退出码(如 'curl-exit-6')。
+    note 是降级链留痕, 死时末尾带最后一个 curl 退出码(如 'curl-exit-6');
+    探活认出挑战页时带 CHALLENGE_NOTE。
     """
     note = note or ""
-    if code == 403:
+    if code in (403, 429) or CHALLENGE_NOTE in note:
+        # 403: WAF 拦爬虫; 429: 限流(正解是退避, 改降级链参数没用, 2026-12-21 归入此类);
+        # 挑战页: HTTP 200 但正文不是页面(Incapsula 型)
         return CAUSE_C
     if code in (404, 410):
         return CAUSE_B
@@ -354,6 +382,10 @@ def probe_one(sid, url, alt_urls=()):
     **多入口**(2026-10-30): 主入口死了不代表源死了 —— 逐个试 alt_urls, 任一
     入口活就算活, 并把**活的那个入口**带回给取数段(取数必须用同一个入口,
     否则探活用 A、取数用 B, 等于没救)。
+
+    **挑战页**(2026-12-21): HTTP 200 但正文是反爬挑战页的入口不算活 —— 与连不上
+    同样处理(试下一个入口, 都不行按死源记, note 带 CHALLENGE_NOTE)。正文本来就要
+    整页下载(过去直接丢进 /dev/null), 留下来只多占一点内存, 不多花请求。
     """
     if not url.startswith(("http://", "https://")):
         return sid, 0, "dead", "", ""
@@ -361,12 +393,16 @@ def probe_one(sid, url, alt_urls=()):
     last_code, last_note = 0, ""
     for cand in candidates:
         try:
-            code, _body, note = http_get(cand, TIMEOUT_SECS)
+            code, body, note, _headers = http_get_full(cand, TIMEOUT_SECS, want_body=True)
         except Exception:
-            code, note = 0, ""
-        if classify(code) == "ok":
-            return sid, code, "ok", note, cand
-        last_code, last_note = code, note
+            code, body, note = 0, b"", ""
+        ok = classify(code) == "ok"
+        challenge = challenge_kind(body) if ok else ""
+        if ok and not challenge:
+            return sid, code, "ok", note or "", cand
+        # 挑战页比超时/连接失败更能说明死因: 已记下的不被后面入口的失败覆盖
+        if CHALLENGE_NOTE not in last_note:
+            last_code, last_note = code, ("%s %s" % (note or "", challenge)).strip()
     return sid, last_code, "dead", last_note, ""
 
 

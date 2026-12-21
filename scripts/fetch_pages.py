@@ -23,6 +23,7 @@ search-log 当线索不存档; 需要搜索才能发现的条目(输华议定书
 
 import argparse
 import datetime
+import html as html_mod
 import json
 import os
 import re
@@ -179,9 +180,32 @@ def curl(url, timeout=FETCH_TIMEOUT, max_bytes=400000):
     return code, body
 
 
+def _document_base(html, entry_url):
+    """页面声明的 <base href>(2026-12-21, S1): 有就返回它, 没有或不可用返回 None。
+
+    多数 CMS 的列表页用**相对路径**写文章链接, 浏览器按 <base href> 解析; 不认它、
+    拿入口页 URL 去拼, 入口一旦不是站点根(栏目页)就会拼错 —— 波兰 WetGIW 的
+    `/main/aktualnosci` 列表里 `main/komunikaty/…/idn:3295` 被拼成 `/main/main/…`,
+    11-07 换入口后整源零产出一个多月(known-issues S1)。
+    只在前 64KB 里找(<base> 只应出现在 <head>); 值先按入口页解析一次(相对 /
+    协议相对的 base 也算), 解析出来不是 http(s) 就当没有(退回旧行为)。
+    """
+    from urllib.parse import urljoin
+    m = re.search(r"<base\b[^>]*\bhref=[\"']([^\"']+)[\"']", (html or "")[:65536], re.I)
+    if not m:
+        return None
+    base = urljoin(entry_url, html_mod.unescape(m.group(1).strip()))
+    return base if base.startswith(("http://", "https://")) else None
+
+
 def extract_links(html, base_url):
     """抽 (href, 锚文本), 相对链接用 urljoin 解析成绝对(多数 CMS 新闻列表是相对路径,
     10-25 实测不解析相对链接会丢掉几乎全部新闻入口)。
+
+    基准地址(2026-12-21): 页面声明了 <base href> 就按它解析(浏览器语义, 见
+    _document_base), 否则按入口页 URL —— 入口是站点根时两者恰好相同, 所以这个
+    缺陷只在「入口换到栏目页」之后才暴露。跨站链接不受影响: pick_candidates 的
+    同站过滤认的仍是入口页域名。
 
     **行内日期上下文(2026-10-31)**: 多数政府新闻列表的日期不在 <a> 锚文本里,
     而在同一行的紧随文本里 —— 两种形态: 纯文本 `标题</a>（令和8年10月30日）`
@@ -198,6 +222,7 @@ def extract_links(html, base_url):
     紧邻的下一条 <a>, 丢大部分链接。
     代价: 存档标题会带日期尾巴(纯展示字段, 溯源链读的是原文, 不受影响)。"""
     from urllib.parse import urljoin
+    base_url = _document_base(html, base_url) or base_url
     links = []
     for m in re.finditer(r"<a\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>"
                          r"(.*?)</a>(?=((?:(?!<a\b|</li>|</tr>).){0,400}))",
@@ -280,7 +305,49 @@ def page_publish_date(html):
     text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html,
                   flags=re.S | re.I)
     text = re.sub(r"<[^>]+>", " ", text)
-    return parse_date(text[:20000])
+    d = parse_date(text[:20000])
+    # 旧扫描(前 20000 字符, 含 <head> 残留)读不出 → 2026-12-21 起补一步: 剥掉
+    # <head> 后从正文标题往后找(known-issues S2)。旧扫描命中时行为与之前完全一致。
+    return d if d else _date_after_title(html)
+
+
+# 以标题为锚时取主标题的前多少个非空白字符(够定位, 又不会因为标题被截断而落空)
+TITLE_KEY_CHARS = 40
+
+
+def _date_after_title(html):
+    """前 20000 字符读不出日期时的补充扫描(2026-12-21, S2): 剥掉 <head>, 从**正文
+    标题之后**开始找第一个日期; 找不到返回 None。
+
+    病根: 政府站文章页 <head> 的残留(样式表剥掉后剩下的模板文本)加多级菜单能把
+    正文挤到两三万字之后 —— 乌克兰 DPSS 的发布日期 `posted 05 October 2026` 在
+    去标签文本第 40735 字符处, 旧扫描永远读不到 → 取数段判「过期」并提交快照 →
+    整源静默零产出。
+
+    为什么以标题为锚、而不是整页往后扫: 排在正文**前面**、带日期的「最新消息」
+    侧栏是错归日期的主要来源(旧文配侧栏的当日日期 → 旧闻天天被当新文存档);
+    以标题为锚能跳过它。标题在正文里定位不到就返回 None —— 与旧行为一致, 宁可漏。
+    标题比对忽略空白: 去标签会把行内标签换成空格(`Standards<span>:</span>` 之类),
+    逐字比对会落空。
+    """
+    if not html:
+        return None
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    if not m:
+        return None
+    title = html_mod.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+    title = re.sub(r"\s+", " ", title).strip()
+    # 主标题: 截到第一个「 | 」「 - 」「 — 」类分隔符之前
+    key = re.sub(r"\s+", "", re.split(r"\s+[|\-–—»]\s+", title)[0])[:TITLE_KEY_CHARS]
+    if len(key) < 8:
+        return None
+    body = re.sub(r"<head.*?</head>", " ", html, count=1, flags=re.S | re.I)
+    body = re.sub(r"<script.*?</script>|<style.*?</style>", " ", body, flags=re.S | re.I)
+    body = html_mod.unescape(re.sub(r"<[^>]+>", " ", body))
+    m2 = re.compile(r"\s*".join(re.escape(ch) for ch in key)).search(body)
+    if not m2:
+        return None
+    return parse_date(body[m2.end():m2.end() + 20000])
 
 
 def verify_dates(to_verify, today, per_source_cap=2):

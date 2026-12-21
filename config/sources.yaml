@@ -421,7 +421,10 @@ sources:
     coverage: [animal]
     tier: 1
     schedule: am
-    track: policy
+    # 2026-12-21 退役为 background: 域名 rshn-khv-eao.ru 解析失败(curl 退出码 6),
+    # 主备入口 2026-12-08 起连续 14 天探活即死 —— 站点已下线, 不是改参数能救的。
+    # 俄罗斯全境的措施由 ru-fsvps(联邦兽医与植物卫生监督局)承接。域名恢复可改回
+    track: background
     lang: [ru]
     method: browse
     notes: 与中国接壤的远东地区兽医通报, 对传入路径评估价值高
@@ -464,7 +467,11 @@ sources:
     coverage: [animal]
     tier: 1
     schedule: am
-    track: policy
+    # 2026-12-21 改为 outbreak: 名与实都是疫情报告系统(TSIS), 不产出政策 ——
+    # 备用入口(研究所首页)带日期的链接是疫情风险评估 PDF 与 FAQ, 近 14 天零存档;
+    # 主入口 tsis.fli.de/Reports/Info.aspx 已 404。疫情背景仍可在研判时引用,
+    # 不进 policy 档主动扫描(known-issues S5)
+    track: outbreak
     lang: [en, de]
     method: browse
     notes: 德国联邦动物卫生研究所疫情报告系统
@@ -556,7 +563,10 @@ sources:
     coverage: [measures, animal, plant]
     tier: 1
     schedule: weekly
-    track: policy
+    # 2026-12-21 退役为 background: 域名 mafd.gov.la 解析失败(curl 退出码 6),
+    # 2026-12-08 起连续 14 天探活即死 —— 站点已下线。是否在 ePing 关注面以
+    # policy_eping_watch_countries 为准。域名恢复可改回
+    track: background
     lang: [lo, en]
     method: browse
     notes: |
@@ -569,7 +579,10 @@ sources:
     coverage: [measures, animal, plant]
     tier: 1
     schedule: weekly
-    track: policy
+    # 2026-12-21 退役为 background: 域名 moa.gov.mm 解析失败(curl 退出码 6),
+    # 2026-12-08 起连续 14 天探活即死 —— 站点已下线。是否在 ePing 关注面以
+    # policy_eping_watch_countries 为准。域名恢复可改回
+    track: background
     lang: [my, en]
     method: browse
     notes: |
@@ -581,7 +594,10 @@ sources:
     coverage: [measures, animal]
     tier: 1
     schedule: weekly
-    track: policy
+    # 2026-12-21 退役为 background: 域名 kpvs.gov.kp 解析失败(curl 退出码 6),
+    # 2026-12-08 起连续 14 天探活即死。朝鲜不是 WTO 成员、没有 ePing 通报,
+    # 站点下线后暂无替代官方入口, 只作低频人工观察。域名恢复可改回
+    track: background
     lang: [ko]
     method: search
     notes: |
@@ -758,8 +774,9 @@ sources:
     name: 越南农业与农村发展部
     # 2026-12-21 退役为 background: www.mard.gov.vn 与 mard.gov.vn 的 443/80 端口从生产 VPS
     # 和开发机都是连接超时(两处不同网络表现一致, 换入口、换参数都救不回)。替代口径: 越南的
-    # SPS 措施由 ePing 承接(Vietnam=C704 在 watch 里), 与 2026-10-30 死源分诊的「走替代
-    # 上游」一致。政府法律文件门户 vanban.chinhphu.vn 可达(A 级)但是全部委文件流、没有按
+    # SPS 通报面由 ePing 承接(Vietnam=C704) —— 前提是国别行还在: ePing 的关注标签按
+    # policy_watch_countries 的国别行取(2026-12-21 修, 此前取自在扫的源, 源一退役通报面
+    # 就丢, known-issues S6), 与 2026-10-30 死源分诊的「走替代上游」一致。政府法律文件门户 vanban.chinhphu.vn 可达(A 级)但是全部委文件流、没有按
     # 部委筛选, 且近 4 天农业农村环境部的 2 份文件都与检疫无关 —— 不值得接。站点恢复
     # 可达再改回 track: policy。
     url: https://www.mard.gov.vn/Pages/default.aspx
@@ -787,7 +804,8 @@ sources:
     # 直接 403 并带 Akamai 参考号。生产 VPS 与开发机(不同出口 IP)表现一致, 属按客户端
     # 指纹拦截, 换入口、换出口都救不回(2026-10-30 起连死)。同部其它官方域也用不上:
     # legislation.gov.au 是纯前端渲染(HTML 里没有日期), haveyoursay 根路径 404。
-    # 替代口径: 澳大利亚是 ePing watch 成员(C036), SPS 通报照常进台账。
+    # 替代口径: 澳大利亚的 SPS 通报面由 ePing 承接(C036) —— 前提是国别行还在(ePing 关注
+    # 标签按国别行取, 2026-12-21 修, known-issues S6; 此前取自在扫的源, 源一退役通报面就丢)。
     # 别把 BICON 加回来当入口。
     url: https://www.agriculture.gov.au/
     alt_urls: [https://agriculture.gov.au/]
@@ -909,7 +927,10 @@ sources:
     coverage: [measures, plant]
     tier: 1
     schedule: am
-    track: policy
+    # 2026-12-21 退役为 background: 域名 bpi.da.gov.ph 解析失败(curl 退出码 6),
+    # 2026-12-08 起连续 14 天探活即死 —— 站点已下线。菲律宾的措施经 WTO ePing
+    # 承接(是否在关注面以 policy_eping_watch_countries 为准)。域名恢复可改回
+    track: background
     lang: [en]
     method: browse
     notes: 植物检疫和有害生物管控
@@ -1109,7 +1130,10 @@ sources:
     coverage: [measures, animal, plant]
     tier: 1
     schedule: weekly
-    track: policy
+    # 2026-12-21 退役为 background: 这是 NASDA 的州农业部门名录页(Agent 时代的
+    # 检索入口, method: search), 确定性取数下抓到的只是一页地址目录, 近 14 天零存档。
+    # 州级公告靠检索定位, 不进 policy 档主动扫描(known-issues S5)
+    track: background
     lang: [en]
     method: search
     notes: 以州名+state veterinarian/department of agriculture/plant regulatory official检索并回溯各州官方域名
@@ -1121,7 +1145,11 @@ sources:
     coverage: [measures]
     tier: 1
     schedule: daily
-    track: policy
+    # 2026-12-21 退役为 background: epingalert.org 是前端应用, 这个入口抓到的只是
+    # 应用外壳(14 个链接、近 14 天零存档), 却天天计入「存活源」。ePing 通报的实际
+    # 来源是骨干脚本 fetch_eping.py(WTO 官方 API, run_scan.sh 无条件调用, 不读本块
+    # 的 track), 不受影响。留块是为了保留名称与调研记录(known-issues S5)
+    track: background
     lang: [en]
     method: browse
     notes: |
@@ -1147,7 +1175,11 @@ sources:
     coverage: [measures, animal]
     tier: 1
     schedule: am
-    track: policy
+    # 2026-12-21 退役为 background: 这个地址是疫病专题导航页(73 条待验链接都是
+    # 疾病词条, 不是公告列表), 近 14 天零存档; 探活还常拿到欧盟站的 429(限流)。
+    # 欧盟的检疫法规由骨干脚本 fetch_eurlex.py 承接(EUR-Lex/CELLAR), 成员国措施
+    # 走 ePing。留块备查(known-issues S5)
+    track: background
     lang: [en]
     method: browse
     notes: 欧盟动物疫病紧急措施与贸易限制公告(SERS); 政策变化监测重点源
@@ -1162,7 +1194,11 @@ sources:
     coverage: [measures, animal, plant]
     tier: 1
     schedule: am
-    track: policy
+    # 2026-12-21 退役为 background: 这个地址是某一个 CELLAR 资源的占位入口
+    # (method: api, 抽不出链接), 真正干活的是骨干脚本 fetch_eurlex.py —— 它由
+    # run_scan.sh 无条件调用, 不读本块的 track, 不受影响。占位入口留在 policy 档
+    # 只会天天计入「存活源」(近 14 天经它零存档)。留块保留名称与调研记录(S5)
+    track: background
     lang: [en]
     method: api
     notes: CELLAR 内容协商免注册无 WAF; celex 序号推进发现(R/L/D 系列, 状态在

@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scan_targets
+import probe_channels
 import fetch_pages
 
 ENTRY_TIMEOUT = 20        # 入口页单次超时(秒), 比取数口径略宽(验收允许慢一次; 12s 会误杀 gov.uk 型慢站)
@@ -51,6 +52,11 @@ def audit_one(url, today):
         return out
     if code < 200 or code >= 400:
         out["why"] = "HTTP %s" % code
+        return out
+    if probe_channels.challenge_kind(html):
+        # HTTP 200 的反爬挑战页(Incapsula 型, 2026-12-21): 看着像 C 级「抽不出链接」,
+        # 实际是整站反爬 —— 换入口、调参数都没用, 直接判 X, 别再往下验级
+        out["why"] = "反爬挑战页(HTTP %s 但正文不是页面): 取数侧无解, 换入口/调参数都没用" % code
         return out
     links = fetch_pages.extract_links(html or "", url)
     confirmed, to_verify = fetch_pages.pick_candidates(links, url, today)

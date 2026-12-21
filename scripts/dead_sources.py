@@ -13,7 +13,7 @@
   · 零产出 = 探活活、但当日一条没存出来(抓到了却没可用条目 —— 假活);
   · 死因分类 A/B/C/D 见 probe_channels.classify_dead_cause:
       A 参数可救(换参数/换入口能救) / B 入口配置错(URL 错了) /
-      C 反爬封锁(403, curl 无解) / D 源已失效(DNS 不解析/连不上)。
+      C 反爬封锁(403/429/挑战页, curl 无解) / D 源已失效(DNS 不解析/连不上)。
 
 用法:
   python scripts/dead_sources.py                    # 近 7 日

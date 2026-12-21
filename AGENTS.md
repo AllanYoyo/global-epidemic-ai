@@ -230,6 +230,11 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
 12-19 八项上线后，近 14 天 search-log 里仍有 22 个源天天空转（9 个入口是首页、天天判
 「未变」，2 个抽不出链接，11 个探活即死）。用户选了对华贸易大头里的 5 个先做只读调研
 （澳 / 美 / 韩 / 加 / 越），实证与逐源结论见 `docs/known-issues.md` 的「2026-12-21」小节。
+第二批（其余零产出源）同日做完：**没有一个能靠换入口救活**；查出取数内核三处缺陷
+（`<base href>` / 日期扫描窗口 / HTTP 200 的反爬挑战页）并处置了十个零产出源，修的过程中
+又查出上一批引入的回归 S6（ePing 关注面挂在在扫的国别源上）—— 当日全部修复
+（S1~S3 / S5 / S6），实证与逐源表见 `docs/known-issues.md`「未修复」区 S1~S6（含 31 个
+零存档源的分类表，以及「国别源值不值得留」的台账数据）。
 **下面几条是行为变化与纪律**：
 
 - **韩国农林部换成三个栏目列表页源**：`kr-mafra`（通知·公告）/ `kr-mafra-legis`
@@ -242,8 +247,24 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
 - **`au-agriculture` / `vn-mard` 退役为 `track: background`**：澳农业部主站与 BICON 被
   Akamai **按客户端指纹**拦截（TCP/TLS 通、请求后 0 字节；生产与开发机不同出口表现一致，
   换出口 IP、换 UA、换 HTTP 版本都没用），越农业部站点 443/80 端口不通。**别把它们或
-  BICON 加回 policy 档**，也别再花时间调参数救 —— 两国的 SPS 措施由 ePing 承接
-  （Australia=C036 / Vietnam=C704 都在 watch 里）。`test_smoke.py` 有断言钉着。
+  BICON 加回 policy 档**，也别再花时间调参数救 —— 两国的 SPS 通报面由 ePing 承接
+  （Australia=C036 / Vietnam=C704）。**这条只在下一条的解耦修复之后才成立**：此前 ePing
+  的关注标签取自在扫的源，源一退役通报面就丢。`test_smoke.py` 有断言钉着。
+- **退源 ≠ 退通报面（S6，2026-12-21 修）**：ePing 骨干的关注成员 = `policy_watch_countries`
+  里**全部国别行**的 `en` 标签（`scan_targets.country_labels()`）+
+  `policy_eping_watch_countries`。此前它取的是 `_pick()` 的标签 —— 一个国家的国别源一改
+  `track: background`，那个国家的 WTO 通报就跟着不拉（12-21 实测：澳越退役后少了
+  Australia / Vietnam；新配置上线后的第一轮才会触发，所以在上线前修掉了）。口径：
+  **国别行在，通报面就在；源的 track 只决定抓不抓那个网站**。要收缩某国的 ePing 面就改
+  它的国别行，不要靠退源；给国别行加国家 = 给 ePing 加关注成员。部署后核对第一轮日志的
+  `[fetch_eping] watch 成员` 一行含 `Australia=C036`、`Vietnam=C704`。
+- **判断一个国别源值不值得留，看「存档 → 入库」转化率，不看存档量**：12-21 台账实测，
+  近 60 天 306 条里 ePing 164 / 国别站 110 / EUR-Lex 26；「直接涉及中国」14 条里国别站占
+  8 条（对华双边措施——出口商注册、议定书、针对具体企业的暂停——不向 WTO 通报，ePing
+  里没有，这是国别源不可替代的部分）。而俄罗斯、哈萨克斯坦是每轮存档最多的两个源
+  （14 天各 28 / 24 份），近 60 天进台账却只有 1 条 / 0 条（政策走 ePing，网站存档几乎全被
+  抽取端拒掉）。**欧盟成员国的国家站默认低优先级**（政策主体在 EUR-Lex，成员国无权单独
+  对第三国设禁令），只保留会发布对华双边议定书的站点。
 - **判「为什么空转」先分层，再决定值不值得救**（这一批五源只有一个能靠换入口救活）：
   ①入口页本身错（语言选择页 / 停用提示页 / 门户首页）→ 换列表页可救；
   ②整站按指纹拦截或端口不通 → 不可救，退役；
@@ -260,6 +281,41 @@ global-policy-search skill 仍为交互式检索入口（会话补数走 `run_sc
   Atom，全年约 12~15 条相关）都要**单写脚本**（同 `fetch_eping.py` / `fetch_eurlex.py`
   的形态：退出码体现成败、登记 `backbone_health.py`），不是改 sources.yaml 能解决的；
   排期时按这个量级估收益。澳 `legislation.gov.au` 是纯前端渲染，接口未调研。
+- **零存档先按台账定名单，再分诊**（第二批的教训：第一批凭印象列名单，漏了一整组「站点
+  活着、列表可用、却一条没存出来」的源）：近 14 天 `fetch-status.json` 逐源存档，12-21 实测
+  47 源里只有 16 个出过存档。零存档分五类 —— 探活即死 / HTTP 200 的挑战页或指纹拦截 /
+  纯前端或需 POST / **自身取数逻辑缺陷** / 结构性零产出 —— 处置完全不同。
+- **HTTP 200 ≠ 抓到页面**：Incapsula 挑战页是 200 + 不到 1 KB 的 HTML（标记
+  `_Incapsula_Resource` / `Request unsuccessful. Incapsula incident ID`），新西兰
+  Beehive / MPI / biosecurity 与泰国畜牧厅都是这个形态；**RSS 不绕反爬**（被挡的站 RSS
+  端点返回同一个挑战页）。看到「探活活、0 链接、天天未变」先看页面体积和这两个标记。
+  探活现已识别挑战页并按死源记（死因 C，S3）；`entry_audit.py` 见到挑战页直接判 X。
+  Akamai 指纹拦截的形态是 TCP/TLS 通、请求后 0 字节（澳农业部、加拿大 `www.canada.ca`），
+  换 UA、浏览器头、HTTP 版本都无效 —— 别再试。欧盟站会对生产机回 429，归入 C（限流，
+  正解是退避），不是「参数可救」。
+- **`extract_links` 认 `<base href>`；日期读不出时以标题为锚补扫（S1 / S2，2026-12-21 修）**：
+  S1 —— 页面声明了 `<base href>` 就按它解析相对链接（此前拿入口页 URL 拼，波兰 WetGIW 自
+  11-07 换入口起文章链接全是 `/main/main/…` 404）；同站过滤仍认入口域，`<base>` 指向别的
+  站也送不进候选。S2 —— `page_publish_date` 的旧扫描（前 20000 字符）原样保留，读不出才剥
+  `<head>`、从正文标题之后找第一个日期（标题之前带日期的侧栏不算；定位不到标题仍返回
+  None）。两处都是通用缺陷，不绑定具体源；波兰、乌克兰只是已知实例，实际增量都有限
+  （乌克兰英文站近期几乎无新闻）。**改入口要同时验「相对链接拼得对不对」**：入口是站点根
+  时 `<base>` 缺陷不暴露，换到栏目页才全错。
+- 已处置（S5，2026-12-21）：de-fli 改 `track: outbreak`（疫情报告系统）；域名解析失败的
+  kp-vet / la-mafd / mm-myanmar / ph-bpi / ru-rshn-khv 与结构性零产出的 us-state-agri /
+  wto-eping / eu-eurlex / eu-sante-sers 改 `track: background`，policy 档 47 源 → 37 源
+  （测试钉着分块 7 块：6×6+1）。**别把它们加回 policy 档**（通报面不靠它们，见 S6）。
+  仍未处置、也**别去调参数救**的：被反爬挡死的 id-dvs（Cloudflare 403）/ in-ppqs
+  （WAF 403）/ nz-beehive / th-dld / ro-ansvsa / tr-tarimorman；纯前端的 in-dahd / my-dvs /
+  mn-vet / no-mattilsynet / ph-bai / mx-senasica。逐源实证见 known-issues 的 S 块。
+- 调研已经试过、别重复试的几条路：加拿大 CFIA 的官方新闻全部挂在 `www.canada.ca`
+  （Akamai 拦），自家域名 `inspection.canada.ca` 上没有新闻列表，GC News Atom
+  （`api.io.canada.ca`）可达、精度高但条目只有 190~310 字符摘要、没有正文 —— 要做骨干
+  只能做「仅摘要」，待定；墨西哥联邦公报的 RSS 筛选是 POST 表单（按机构/主题），需单写
+  脚本；泰国农业厅 RSS 通但内容是 PR 新闻；新西兰政府公报可达但要改三处才可用、相关性低。
+  RSS 可达的只有三家：波兰 WetGIW（以疫情通报为主，政策类仅双边议定书）、塞尔维亚农业部（`/feed/`，证书有问题要带
+  宽松 TLS，10 条、最新 12-18；首页现有 211 个链接，11-07 记的「JS 壳、仅 4 个 href」已不
+  成立，条目相关性未逐条核）、泰国农业厅（PR 新闻）。
 
 ## 取数内核(2026-10-29 起: urlwatch 移植版)
 

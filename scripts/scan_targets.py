@@ -210,6 +210,28 @@ def eping_watch_labels():
         return parse_eping_watch_countries(f.read())
 
 
+def country_labels():
+    """policy_watch_countries 里**全部国别行**的 en 标签(去重保序), 与源是否在扫无关。
+
+    **ePing 的关注面不能挂在「今天在扫的源」上**(2026-12-21 修): fetch_eping 原来拿
+    _pick() 返回的 en 当 watch 标签 —— 一个国家的国别源一退役(track 改 background),
+    这个国家的 WTO 通报就跟着不拉了。12-21 实测: 澳、越两国源退役后标签集少了
+    Australia / Vietnam, 而当时写进配置的承诺恰恰是「两国的 SPS 措施由 ePing 承接」;
+    再退一批源还会连带丢掉老挝、缅甸。
+    现在的口径: 关注面按**国别行**取 —— 国别行在, 通报面就在; 源的 track 只决定
+    要不要抓那个网站。要收缩某国的 ePing 面, 就删(或改)它的国别行, 而不是退源。
+    """
+    with open(SOURCES_PATH, encoding="utf-8") as f:
+        tiers = parse_watch_countries(f.read())
+    out = []
+    for tier in tiers:
+        for c in tiers[tier]:
+            en = c.get("en") or ""
+            if en and en not in out:
+                out.append(en)
+    return out
+
+
 def _pick(date_str, group=None):
     """选定当日的 (档位, 国别cn, 国别en, 源id, 入口URL) 列表。
 

@@ -702,11 +702,12 @@ def main():
     raw_dir = os.path.join(DATA_DIR, "raw", date_str)
     os.makedirs(raw_dir, exist_ok=True)
 
-    picked = scan_targets._pick(date_str)
-    labels = set()
-    for _t, _cn, en, _sid, _u in picked:
-        labels.add(en)
-    # ePing 专项 watch 国别(2026-11-04, P1-2): 这批国家没有国别源, 只进通报面。
+    # watch 标签 = 配置里**全部国别行**的 en + ePing 专项 watch 国别(2026-11-04, P1-2:
+    # 这批国家没有国别源, 只进通报面)。
+    # 2026-12-21 修: 原来取 _pick() 的 en —— 标签跟着「今天在扫的源」走, 一个国家的
+    # 国别源一退役(track 改 background), 它的 WTO 通报就跟着不拉了(澳、越实测)。
+    # 现在按国别行取, 与源轨道脱钩; 详见 scan_targets.country_labels()。
+    labels = set(scan_targets.country_labels())
     labels.update(scan_targets.eping_watch_labels())
     members = _load_members(DATA_DIR, key)
     matched, reverse, unmatched = match_members(labels, members)

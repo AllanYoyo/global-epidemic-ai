@@ -4797,6 +4797,57 @@ class FetchEpingTests(unittest.TestCase):
                              "%s 只进 ePing 面, 不进国别源扫描" % label)
 
 
+    def test_eping_watch_faces_do_not_depend_on_source_track(self):
+        """2026-12-21 回归修复: ePing 关注面按国别行取, 与国别源的 track 脱钩。
+
+        原实现拿 _pick() 的 en 当 watch 标签 —— 澳、越两国源退役(track 改 background)
+        后标签集就少了 Australia / Vietnam, 而配置里写的承诺恰恰是「两国的 SPS 措施
+        由 ePing 承接」; 新配置上线后的第一轮就会停止拉两国的 WTO 通报。再退一批源
+        还会连带丢掉老挝、缅甸。
+        """
+        import scan_targets
+        labels = set(scan_targets.country_labels()) | set(scan_targets.eping_watch_labels())
+        sources = scan_targets.load_sources()
+        # 现行配置: 澳、越两国的国别源已退役(a360b4d), 但它们的通报面必须在
+        for sid, en in (("au-agriculture", "Australia"), ("vn-mard", "Vietnam")):
+            self.assertNotEqual(sources[sid].get("track"), "policy", sid)   # 前提: 源确实退役了
+            self.assertIn(en, labels, "%s 的国别源已退役, ePing 标签不能跟着丢: %s" % (sid, en))
+        for en in ("United States", "European Commission SANTE", "Poland", "South Korea",
+                   "Laos", "Myanmar"):
+            self.assertIn(en, labels)
+        # 去重保序
+        self.assertEqual(len(scan_targets.country_labels()),
+                         len(set(scan_targets.country_labels())))
+        # 骨干脚本不再从「今天在扫的源」取标签
+        with open(os.path.join(REPO, "scripts", "fetch_eping.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("scan_targets.country_labels()", src)
+        self.assertNotIn("scan_targets._pick(", src)
+        # 单元: 国别行里唯一的源是 background → 不进扫描清单, 但 ePing 标签仍在
+        yaml = ("policy_watch_countries:\n  priority_1:\n"
+                "    - {cn: 某国, en: Nulandia, source_ids: [nl-x]}\n"
+                "  regional:\n    - {cn: 某地区, en: Regionland, source_ids: [rg-x]}\n"
+                "policy_eping_watch_countries:\n  - {cn: 甲, en: Alphaland}\n"
+                "sources:\n"
+                "  - id: nl-x\n    name: x\n    url: https://x.test/\n    track: background\n"
+                "  - id: rg-x\n    name: y\n    url: https://y.test/\n    track: policy\n")
+        saved = scan_targets.SOURCES_PATH
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as f:
+                f.write(yaml)
+                tmp = f.name
+            scan_targets.SOURCES_PATH = tmp
+            picked = scan_targets._pick("2026-12-21")
+            self.assertEqual([p[3] for p in picked], ["rg-x"])                    # nl-x 不扫
+            self.assertEqual(scan_targets.country_labels(), ["Nulandia", "Regionland"])  # 标签仍在
+        finally:
+            scan_targets.SOURCES_PATH = saved
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+
 class TaiwanNormalizationTests(unittest.TestCase):
     """涉台表述统一(2026-11-04 用户拍板): 一律「中国台湾省」。
 

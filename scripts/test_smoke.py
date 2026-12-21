@@ -2228,8 +2228,18 @@ class TokenEconomyTests(unittest.TestCase):
                      "border_neighbours", "export_partners", "state_level"):
             self.assertIn(tier, tiers_seen, "档位缺失: %s" % tier)
         sids = {sid for _t, sid in first}
-        for sid in ("ru-fsvps", "uk-defra", "jp-maff", "vn-mard", "au-agriculture"):
+        # 2026-12-21 入口调研: vn-mard / au-agriculture 退役为 background(农业部站点
+        # 端口不通 / 被 Akamai 按客户端指纹拦截), 不再在清单里; 样例换成同档仍在扫的源
+        for sid in ("ru-fsvps", "uk-defra", "jp-maff", "kz-agri", "nz-beehive"):
             self.assertIn(sid, sids, "轮转档源失明: %s" % sid)
+        # 韩国农林部三个栏目列表页源必须都在清单里(2026-12-21 换入口 + 新增两个)
+        for sid in ("kr-mafra", "kr-mafra-legis", "kr-mafra-press"):
+            self.assertIn(sid, sids, "韩国农林部栏目源失明: %s" % sid)
+        # 已退役的源不得回到 policy 档: 它们的入口救不回(见 sources.yaml 块内注释),
+        # 加回来只会在死源台账里天天挂「连死」
+        for sid in ("au-agriculture", "vn-mard"):
+            self.assertNotIn(sid, sids, "已退役源仍在 policy 档: %s" % sid)
+            self.assertEqual(scan_targets.load_sources()[sid].get("track"), "background", sid)
         # 同源跨档重复挂载只扫一次
         self.assertEqual(len(sids), len(first))
         self.assertGreaterEqual(len(first), 40)  # 47 policy 源的量级下限
@@ -2427,6 +2437,8 @@ class FetchGroupingTests(unittest.TestCase):
         # 与 ePing API 骨干同质) → 46 源, 末块 5→4
         # 2026-11-15: eu-eurlex 新增(CELLAR celex 序号推进, 欧洲断供修复) → 47 源,
         # 末块 4→5
+        # 2026-12-21: kr-mafra-legis / kr-mafra-press 新增(+2), au-agriculture /
+        # vn-mard 退役为 background(−2) → 仍 47 源, 分块不变
         self.assertEqual(scan_targets.groups_info("2026-10-25"),
                          {1: 6, 2: 6, 3: 6, 4: 6, 5: 6, 6: 6, 7: 6, 8: 5})
 

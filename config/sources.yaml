@@ -71,7 +71,7 @@ policy_watch_countries:
     - {cn: 哈萨克斯坦, en: Kazakhstan, aliases: [Kazakhstan Agriculture], source_ids: [kz-agri], shard: "1 2 3 4 5 6 7"}
     - {cn: 蒙古, en: Mongolia, aliases: [Mongolia Veterinary], source_ids: [mn-vet], shard: "1 2 3 4 5 6 7"}
     - {cn: 日本, en: Japan, aliases: [MAFF], source_ids: [jp-maff], shard: "1 3 5"}
-    - {cn: 韩国, en: South Korea, aliases: [MAFRA], source_ids: [kr-mafra], shard: "2 4 6"}
+    - {cn: 韩国, en: South Korea, aliases: [MAFRA], source_ids: [kr-mafra, kr-mafra-legis, kr-mafra-press], shard: "2 4 6"}
     - {cn: 土耳其, en: Turkey, aliases: [Tarim ve Orman Bakanligi], source_ids: [tr-tarimorman], shard: "1 4"}
     - {cn: 老挝, en: Laos, aliases: [MAFD, 农业与林业部], source_ids: [la-mafd], shard: "2 5"}
     - {cn: 缅甸, en: Myanmar, aliases: [MOA, 农业与灌溉部], source_ids: [mm-myanmar], shard: "3 6"}
@@ -704,23 +704,69 @@ sources:
     lang: [ja]
     method: browse
     notes: HPAI/CSF 通报活跃; 邻国, 传入路径权重高
+  # ---- 韩国农林畜产食品部: 三个栏目列表页各作一个源(2026-12-21 入口调研) ----
+  # 旧入口 /mafra/293/subview.do 是「本站已停用」提示页(站点迁到新 CMS), 天天判「未变」。
+  # 新入口是 k2web 的栏目列表页: 列表自带「작성일 YYYY.MM.DD」日期, entry_audit 三个都是
+  # A 级(2026-12-20 生产网段实测, 窗内分别 8 / 2 / 10 条)。两条实测须知:
+  #   · 别拿首页 /sites/home/index.do 当入口 —— 它把招聘、说明资料等所有栏目混在一起,
+  #     无关条目会占满配额(首页本身也是 A 级, 看着能用);
+  #   · 文章页约 750KB、可见文本前 ~2900 字全是导航菜单, 正文在其后 —— 总长 4000~6700
+  #     字符, 仍在抽取窗口(SNIP_BYTES*2=8192)之内; 服务器分块传输, MAX_BODY_BYTES 不触发。
+  # 同部的农林畜产检疫本部(www.qia.go.kr)别加: 首页列表带日期(A 级), 但文章页一律被
+  # 重定向回首页(带不带 Cookie 都一样), 存档只会存到首页。
   - id: kr-mafra
-    name: 韩国农林畜产食品部(新闻发布)
-    url: https://www.mafra.go.kr/mafra/293/subview.do
-    coverage: [animal]
-    tier: 1
-    schedule: am
-    track: policy
-    lang: [ko]
-    method: browse
-    notes: HPAI/EHD(鹿流行性出血热)近年活跃; 邻国
-  - id: vn-mard
-    name: 越南农业与农村发展部
-    url: https://www.mard.gov.vn/Pages/default.aspx
+    name: 韩国农林畜产食品部(通知·公告)
+    url: https://www.mafra.go.kr/bbs/home/791/artclList.do?layout=unknown
     coverage: [animal, plant]
     tier: 1
     schedule: am
     track: policy
+    # 栏目约 1 条/天, 2026-12-20 的 10 条里 2 条相关(口蹄疫临时移动限制令); 放到 5 是为了
+    # 让无关公告不挤掉相关公告, 满了靠抽取端拒收。满一个月按台账实测再定
+    max_per_source: 5
+    lang: [ko]
+    method: browse
+    notes: HPAI/EHD(鹿流行性出血热)近年活跃; 邻国。口蹄疫/禽流感移动限制令、进口相关公告
+  - id: kr-mafra-legis
+    name: 韩国农林畜产食品部(立法·行政预告)
+    url: https://www.mafra.go.kr/bbs/home/788/artclList.do?layout=unknown
+    coverage: [animal, plant]
+    tier: 1
+    schedule: am
+    track: policy
+    # 栏目约 10 条/15 天, 2026-12-20 的 10 条里 2 条是《家畜传染病预防法》施行令/施行规则
+    # 修订预告; 与同站另两个栏目统一口径放到 5
+    max_per_source: 5
+    lang: [ko]
+    method: browse
+    notes: 法规修订草案预告。修订理由与主要内容在 .hwpx 附件里(读不了), 页面只有公告套话, 抽取只能凭标题概括
+  - id: kr-mafra-press
+    name: 韩国农林畜产食品部(报道资料)
+    url: https://www.mafra.go.kr/bbs/home/792/artclList.do?layout=unknown
+    coverage: [animal, plant]
+    tier: 1
+    schedule: am
+    track: policy
+    # 栏目约 3 条/天, 大多数与检疫无关(市场、评奖、活动); 2026-12-20 的 10 条里约 1~3 条
+    # 相关(对秘鲁葡萄出口检疫、禽流感防疫现场检查)。默认 2 会让相关稿被更新的无关稿
+    # 挤出 7 天窗口, 放到 5; 满一个月按台账实测再定
+    max_per_source: 5
+    lang: [ko]
+    method: browse
+    notes: 新闻稿: 出口检疫谈判、进口限制与解除、防疫对策。无关稿多, 靠抽取端拒收
+  - id: vn-mard
+    name: 越南农业与农村发展部
+    # 2026-12-21 退役为 background: www.mard.gov.vn 与 mard.gov.vn 的 443/80 端口从生产 VPS
+    # 和开发机都是连接超时(两处不同网络表现一致, 换入口、换参数都救不回)。替代口径: 越南的
+    # SPS 措施由 ePing 承接(Vietnam=C704 在 watch 里), 与 2026-10-30 死源分诊的「走替代
+    # 上游」一致。政府法律文件门户 vanban.chinhphu.vn 可达(A 级)但是全部委文件流、没有按
+    # 部委筛选, 且近 4 天农业农村环境部的 2 份文件都与检疫无关 —— 不值得接。站点恢复
+    # 可达再改回 track: policy。
+    url: https://www.mard.gov.vn/Pages/default.aspx
+    coverage: [animal, plant]
+    tier: 1
+    schedule: am
+    track: background
     lang: [vi]
     method: browse
     notes: 陆地边境邻国; ASF/HPAI 常年活跃
@@ -736,12 +782,19 @@ sources:
     notes: FMD/LSD 地理通道国家
   - id: au-agriculture
     name: 澳大利亚农林渔业部
+    # 2026-12-21 退役为 background: www.agriculture.gov.au 与 BICON 都被 Akamai 机器人防护
+    # 拦截 —— TCP/TLS 都通, 请求发出后 0 字节(换 IPv4、浏览器 UA、HTTP/2 都一样), BICON
+    # 直接 403 并带 Akamai 参考号。生产 VPS 与开发机(不同出口 IP)表现一致, 属按客户端
+    # 指纹拦截, 换入口、换出口都救不回(2026-10-30 起连死)。同部其它官方域也用不上:
+    # legislation.gov.au 是纯前端渲染(HTML 里没有日期), haveyoursay 根路径 404。
+    # 替代口径: 澳大利亚是 ePing watch 成员(C036), SPS 通报照常进台账。
+    # 别把 BICON 加回来当入口。
     url: https://www.agriculture.gov.au/
     alt_urls: [https://agriculture.gov.au/]
     coverage: [animal, plant]
     tier: 1
     schedule: am
-    track: policy
+    track: background
     lang: [en]
     method: browse
     notes: 主要贸易伙伴; 无疫国动向外溢参考价值高
